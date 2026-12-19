@@ -1,0 +1,2077 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kestrel Bay CCGT Control Room (WebXR)</title>
+<meta name="claude:search" content="A 3D virtual-reality training control room for a fictional combined cycle gas turbine (CCGT) power station, built with A-Frame and WebXR. The operator starts and runs the gas turbine, HRSG, steam turbine, condenser, pumps and 400 kV grid connection from desk panels and touchable mimics, handles scripted scenarios such as GT trip, feed pump trip, vacuum loss, fuel gas runback, frequency events and grid circuit loss, and reads a station manual on the desk. Includes PCMS protection rack, condition monitoring workstation with trends, Bode and polar plots, an alarm annunciator and an instructor station. Works in phone and desktop browsers and in a VR headset.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #ui { position: fixed; left: 8px; right: 8px; bottom: 8px; z-index: 10; font: 13px/1.35 system-ui, -apple-system, sans-serif; color: #dfe7ee; }
+  #ui .bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  #ui button { font: 600 13px system-ui, sans-serif; color: #fff; background: rgba(31, 45, 58, 0.92); border: 1px solid #3b5163; border-radius: 6px; padding: 9px 11px; min-height: 40px; }
+  #ui button:focus-visible { outline: 2px solid #4fc3f7; }
+  #ui #btnManual { background: rgba(29, 53, 87, 0.95); border-color: #c9a227; }
+  #ui .hint { background: rgba(10, 16, 22, 0.78); border: 1px solid #2a3a48; border-radius: 8px; padding: 6px 10px; }
+  #ui .hint b { color: #fff; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-v1.6.0.min.js"></script>
+<script>
+/* =========================================================================
+   KESTREL BAY CCGT - fictional combined cycle station simulator
+   GT (G1, 280 MW) -> HRSG (HP drum) -> ST (G2, 145 MW) -> condenser
+   Two 400 kV grid circuits, 300 MW each.
+   All figures are illustrative and time is compressed.
+   UK convention: RED = running / closed, GREEN = stopped / open.
+   ========================================================================= */
+const GT  = { RATED: 280, MIN: 40, SYNC: 3000, PURGE_RPM: 700, RAMP: 8 };
+const STC = { RATED: 145, SYNC: 3000, OS_TRIP: 3300, BARRING: 30, ECC_PERMIT: 35, RUNUP: 60 };
+const HR  = { P_SV: 145, P_TRIP: 155, L_LO: 15, L_HI: 85, ST_MIN_P: 40, SUPERHEAT: 50 };
+const CCT_RATING = 300;
+const VIB = { ALERT: 150, TRIP: 250, MAX: 300 };
+const BRG = [
+  { id: 'B1', name: 'HP FRONT', crit: 1750, zeta: 0.15, u: 26, ph: 40 },
+  { id: 'B2', name: 'HP / LP',  crit: 1750, zeta: 0.15, u: 34, ph: 75 },
+  { id: 'B3', name: 'LP / GEN', crit: 1250, zeta: 0.12, u: 30, ph: 120 },
+  { id: 'B4', name: 'GEN NDE',  crit: 1150, zeta: 0.12, u: 22, ph: 160 }
+];
+const BCOL = ['#4fc3f7', '#ffb74d', '#81c784', '#ce93d8'];
+const FAULT_BRG = 1;
+
+const PUMPS = {
+  CWA:  { sys: 'CW',  mw: 2.5, label: 'CW A' },  CWB:  { sys: 'CW',  mw: 2.5, label: 'CW B' },
+  CEPA: { sys: 'CEP', mw: 0.5, label: 'CEP A' }, CEPB: { sys: 'CEP', mw: 0.5, label: 'CEP B' },
+  BFPA: { sys: 'BFP', mw: 3.5, label: 'BFP A' }, BFPB: { sys: 'BFP', mw: 3.5, label: 'BFP B' },
+  VAC:  { sys: 'VAC', mw: 0.3, label: 'VAC PUMP' }
+};
+
+const ALARM_DEFS = [
+  ['GT_TRIP',   'GT TRIP',              'crit'],
+  ['GT_RB',     'GT RUNBACK',           'warn'],
+  ['FG_LOW',    'FUEL GAS PRESS LOW',   'warn'],
+  ['HP_HIGH',   'HP PRESS HIGH',        'crit'],
+  ['DRUM_LO',   'DRUM LEVEL LOW',       'crit'],
+  ['DRUM_HI',   'DRUM LEVEL HIGH',      'warn'],
+  ['BFP_TRIP',  'BFP TRIP',             'warn'],
+  ['CEP_TRIP',  'CEP TRIP',             'warn'],
+  ['CW_TRIP',   'CW PUMP TRIP',         'warn'],
+  ['VAC_LOW',   'COND VACUUM LOW',      'warn'],
+  ['BYP_BLK',   'BYPASS BLOCKED',       'crit'],
+  ['VACP_OFF',  'VAC PUMP OFF',         'warn'],
+  ['ST_TRIP',   'ST TRIP',              'crit'],
+  ['ST_VIB',    'ST VIB ALERT',         'warn'],
+  ['ST_ECC',    'ST ECC HIGH',          'warn'],
+  ['ROTOR_STAT','ST ROTOR STATIONARY',  'warn'],
+  ['F_LOW',     'GRID FREQ LOW',        'warn'],
+  ['F_HIGH',    'GRID FREQ HIGH',       'warn'],
+  ['CCT_OL',    'CIRCUIT OVERLOAD',     'crit'],
+  ['CCT_OPEN',  'GRID CCT OPEN',        'warn']
+];
+
+const UI = { mul: 1, manualOpen: false, page: 0 };
+
+function makeState(hot) {
+  const s = {
+    t: 0, f: 50, fT: 50,
+    cct: { C1: true, C2: true }, cctLock: { C1: false, C2: false }, olT: 0, cctTripped: '',
+    cb: { GT: hot, ST: hot },
+    pump: {}, autoStby: true, cepLossT: 0,
+    vac: hot ? 5.5 : 101, drumP: hot ? 108 : 0, drumL: 50, gen: hot ? 143 : 0, feed: hot ? 143 : 0,
+    shT: hot ? 559 : 20, superheat: 0, bp: 0, bpI: 0, pSP: 50, stValve: hot ? 1 : 0, stVT: hot ? 100 : 0,
+    stFlow: 0, bpFlow: 0, sv: 0, lpT: 0,
+    fgSupply: 36, fgRamp: null, fgP: 29,
+    gt: { state: hot ? 'LOADED' : 'OFF', rpm: hot ? 3000 : 0, mw: hot ? 260 : 0, sp: hot ? 260 : 150,
+          exhT: hot ? 584 : 20, flame: hot, tripped: false, cause: '', fsm: true, runback: false, timer: 0 },
+    st: { state: hot ? 'ON LOAD' : 'BARRING', rpm: hot ? 3000 : 30, mw: hot ? 131 : 0, ecc: hot ? 18 : 15,
+          eccValid: !hot, bowPending: false, tripped: false, cause: '', fault: false, faultRate: 1,
+          faultLevel: 0, tripTimer: 0 },
+    vib: [0, 0, 0, 0], phase: [0, 0, 0, 0], live: [null, null, null, null],
+    latch: BRG.map(() => ({ a: false, t: false })),
+    hist: [], histTimer: 0, bode: { up: [], down: [] }, cm: { tab: 'TRENDS', brg: FAULT_BRG },
+    net: 0, aux: 0, tgt: null, msg: '', msgT: 0, alarms: {}, scn: null
+  };
+  Object.keys(PUMPS).forEach(k => s.pump[k] = { run: hot && ['CWA', 'CWB', 'CEPA', 'BFPA', 'VAC'].includes(k), trip: false });
+  ALARM_DEFS.forEach(([id, label, sev]) => s.alarms[id] = { label, sev, active: false, acked: true });
+  return s;
+}
+let S = makeState(false);
+
+function noise(a) { return (Math.random() - 0.5) * 2 * a; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function say(m) { S.msg = m; S.msgT = 7; }
+function sysRun(sys) { return Object.keys(PUMPS).filter(k => PUMPS[k].sys === sys && S.pump[k].run).length; }
+function sysTrip(sys) { return Object.keys(PUMPS).some(k => PUMPS[k].sys === sys && S.pump[k].trip); }
+function tsat(p) { return 100 * Math.pow(Math.max(p, 1), 0.25); }
+function allAcked() { return Object.values(S.alarms).every(a => a.acked); }
+function ackAll() { Object.values(S.alarms).forEach(a => a.acked = true); }
+
+let ALARM_DT = 0.1;
+function setAlarm(id, on) {
+  // 2 s clear delay stops chattering alarms re-flashing
+  const a = S.alarms[id];
+  if (on) { a.offT = 0; if (!a.active) { a.active = true; a.acked = false; } }
+  else if (a.active) { a.offT = (a.offT || 0) + ALARM_DT; if (a.offT > 2) a.active = false; }
+}
+
+/* ---------------- Pumps ---------------- */
+function pumpStart(id, quiet) {
+  const p = S.pump[id];
+  if (PUMPS[id].sys === 'BFP' && !sysRun('CEP')) { if (!quiet) say('BFP start blocked - no condensate extraction pump running'); return false; }
+  p.trip = false; p.run = true;
+  if (!quiet) say(PUMPS[id].label + ' started');
+  return true;
+}
+function pumpCmd(id) {
+  const p = S.pump[id];
+  if (p.run) { p.run = false; say(PUMPS[id].label + ' stopped'); return; }
+  pumpStart(id);
+}
+function pumpTrip(id, why) {
+  const p = S.pump[id];
+  if (!p.run) return;
+  p.run = false; p.trip = true;
+  say(`${PUMPS[id].label} TRIPPED${why ? ' - ' + why : ''}`);
+  const sys = PUMPS[id].sys;
+  if (S.autoStby && sys !== 'VAC') {
+    const other = Object.keys(PUMPS).find(k => k !== id && PUMPS[k].sys === sys && !S.pump[k].run && !S.pump[k].trip);
+    if (other && pumpStart(other, true)) say(`${PUMPS[id].label} tripped - ${PUMPS[other].label} auto-started`);
+  }
+}
+
+/* ---------------- Gas turbine ---------------- */
+function gtPermissives() {
+  return [
+    ['Fuel gas > 22 bar', S.fgP > 22 || (!S.gt.flame && S.fgSupply - 1 > 22)],
+    ['Drum level 30-70 %', S.drumL > 30 && S.drumL < 70],
+    ['BFP running', sysRun('BFP') > 0],
+    ['Vacuum < 20 kPa', S.vac < 20],
+    ['Grid circuit closed', S.cct.C1 || S.cct.C2],
+    ['No GT trip latched', !S.gt.tripped]
+  ];
+}
+function gtTrip(cause) {
+  const g = S.gt;
+  if (g.tripped) return;
+  g.tripped = true; g.cause = cause; g.flame = false; g.mw = 0;
+  S.cb.GT = false;
+  g.state = g.rpm > 1 ? 'COAST' : 'OFF';
+  say('GT TRIP - ' + cause);
+}
+function gtCmd(c) {
+  const g = S.gt;
+  switch (c) {
+    case 'START': {
+      if (g.state !== 'OFF') return say('GT already running');
+      const bad = gtPermissives().find(p => !p[1]);
+      if (bad) return say('GT start blocked: ' + bad[0]);
+      g.state = 'CRANK'; say('GT start: SFC cranking to purge speed');
+      return;
+    }
+    case 'STOP':
+      if (g.state === 'LOADED') { g.state = 'UNLOAD'; return say('GT unloading for shutdown'); }
+      if (['CRANK', 'PURGE', 'IGNITE', 'ACCEL', 'FSNL'].includes(g.state)) { g.flame = false; g.state = 'COAST'; return say('GT normal stop - running down'); }
+      return say('GT not running');
+    case 'TRIP':
+      if (g.state !== 'OFF' || g.rpm > 1) gtTrip('MANUAL'); else say('GT not running');
+      return;
+    case 'RESET':
+      if (!g.tripped) return say('No GT trip to reset');
+      g.tripped = false; g.cause = ''; return say('GT trip reset');
+    case 'FSM':
+      g.fsm = !g.fsm; return say('Frequency sensitive mode ' + (g.fsm ? 'ON' : 'OFF'));
+    default:
+      if (c.startsWith('SP')) { g.sp = clamp(g.sp + parseInt(c.slice(2), 10), GT.MIN, GT.RATED); say(`GT setpoint ${g.sp} MW`); }
+  }
+}
+
+/* ---------------- Steam turbine ---------------- */
+function stPermissives() {
+  const g = S.st;
+  return [
+    ['On barring', g.state === 'BARRING'],
+    [`Ecc < ${STC.ECC_PERMIT} µm`, g.ecc <= STC.ECC_PERMIT],
+    [`Drum ≥ ${HR.ST_MIN_P} bar`, S.drumP >= HR.ST_MIN_P],
+    [`Superheat ≥ ${HR.SUPERHEAT} °C`, S.superheat >= HR.SUPERHEAT],
+    ['Vacuum < 15 kPa', S.vac < 15],
+    ['No ST trip latched', !g.tripped]
+  ];
+}
+function stCoast() {
+  const g = S.st;
+  g.state = 'RUNNING DOWN';
+  g.bowPending = g.rpm > 600;
+  S.bode.down = [];
+}
+function stTrip(cause) {
+  const g = S.st;
+  if (g.tripped) return;
+  g.tripped = true; g.cause = cause; g.tripTimer = 0;
+  S.cb.ST = false; g.mw = 0; S.stValve = 0; S.stVT = 0;
+  if (g.rpm > STC.BARRING + 5) stCoast();
+  say('ST TRIP - ' + cause);
+}
+function stCmd(c) {
+  const g = S.st;
+  switch (c) {
+    case 'BARRING':
+      if (g.state === 'STOPPED') { g.state = 'BARRING'; say('ST barring gear engaged'); }
+      else if (g.state === 'BARRING') { g.state = 'STOPPED'; say('ST barring disengaged - rotor stopping'); }
+      else say('Barring only available at standstill or turning speed');
+      return;
+    case 'RUN UP': {
+      const bad = stPermissives().find(p => !p[1]);
+      if (bad) return say('ST run-up blocked: ' + bad[0]);
+      g.state = 'RUNNING UP'; S.bode.up = []; return say('ST steam admitted - running up');
+    }
+    case 'RUN DOWN':
+      if (g.state === 'ON LOAD') { g.state = 'UNLOADING'; S.stVT = 0; return say('ST unloading - valves closing, bypass taking steam'); }
+      if (g.state === 'AT SPEED' || g.state === 'OS TEST') { stCoast(); return say('ST valves shut - running down'); }
+      return say('ST not running');
+    case 'OS TEST':
+      if (g.state === 'AT SPEED' && !g.tripped) { g.state = 'OS TEST'; return say(`Overspeed test - raising speed to trip at ${STC.OS_TRIP} rpm`); }
+      return say('Overspeed test only at 3000 rpm with ST breaker open');
+    case 'TRIP':
+      if (g.rpm > 40 || S.cb.ST) stTrip('MANUAL'); else say('ST not running');
+      return;
+    case 'RESET':
+      g.fault = false; g.faultLevel = 0; g.tripTimer = 0;
+      S.latch.forEach(l => { l.a = false; l.t = false; });
+      if (g.tripped) { g.tripped = false; g.cause = ''; say('ST trip reset'); } else say('PCMS latches reset');
+      return;
+    case 'FAULT':
+      g.fault = !g.fault; g.faultRate = 1;
+      return say(g.fault ? 'Bearing fault injected on B2 - watch the CM trends' : 'Fault injection off');
+    default:
+      if (c.startsWith('V')) { S.stVT = clamp(S.stVT + parseInt(c.slice(1), 10), 0, 100); say(`ST valve target ${S.stVT} %`); }
+  }
+}
+
+/* ---------------- Electrical ---------------- */
+function breakerCmd(id) {
+  const g = S.gt, st = S.st;
+  if (id === 'C1' || id === 'C2') {
+    if (S.cct[id]) { S.cct[id] = false; return say(`CCT ${id[1]} opened`); }
+    if (S.cctLock[id]) return say(`CCT ${id[1]} not released by grid control`);
+    S.cct[id] = true; return say(`CCT ${id[1]} closed`);
+  }
+  if (id === 'GT') {
+    if (S.cb.GT) {
+      const rej = g.mw;
+      S.cb.GT = false; g.mw = 0;
+      if (g.state === 'LOADED' || g.state === 'UNLOAD') { g.state = 'FSNL'; g.rpm += rej / GT.RATED * 120; }
+      return say(rej > 20 ? `GT breaker opened on load - ${rej.toFixed(0)} MW rejected` : 'GT breaker opened');
+    }
+    if (g.tripped) return say('GT tripped - reset first');
+    if (g.state !== 'FSNL') return say('GT sync check: GT must be at full speed no load');
+    if (!S.cct.C1 && !S.cct.C2) return say('GT sync check: no grid circuit closed');
+    if (Math.abs(g.rpm - S.f * 60) > 20) return say('GT sync check failed - speed mismatch');
+    S.cb.GT = true; g.state = 'LOADED'; g.mw = 0; g.sp = Math.max(g.sp, 60);
+    return say(`GT synchronised - loading to ${g.sp} MW`);
+  }
+  if (id === 'ST') {
+    if (S.cb.ST) {
+      const rej = st.mw;
+      S.cb.ST = false; st.mw = 0; S.stValve = 0; S.stVT = 0;
+      if (st.state === 'ON LOAD' || st.state === 'UNLOADING') { st.state = 'AT SPEED'; st.rpm += rej / STC.RATED * 150; }
+      return say(rej > 20 ? `ST breaker opened on load - ${rej.toFixed(0)} MW rejected` : 'ST breaker opened');
+    }
+    if (st.tripped) return say('ST tripped - reset first');
+    if (st.state !== 'AT SPEED') return say('ST sync check: ST must be at 3000 rpm');
+    if (!S.cct.C1 && !S.cct.C2) return say('ST sync check: no grid circuit closed');
+    if (Math.abs(st.rpm - S.f * 60) > 20) return say('ST sync check failed - speed mismatch');
+    S.cb.ST = true; st.state = 'ON LOAD'; st.mw = 0; S.stVT = 100;
+    return say('ST synchronised - valves ramping open');
+  }
+}
+
+/* =========================================================================
+   STEP
+   ========================================================================= */
+function stepPlant(dt) {
+  const g = S.gt, st = S.st;
+  S.t += dt; ALARM_DT = dt;
+
+  // ---- Grid
+  S.f += (S.fT - S.f) * Math.min(1, dt * 0.4) + noise(0.002);
+  const nC = (S.cct.C1 ? 1 : 0) + (S.cct.C2 ? 1 : 0);
+  if (nC === 0) {
+    if (S.cb.GT) { const rej = g.mw; S.cb.GT = false; g.mw = 0; if (g.state === 'LOADED' || g.state === 'UNLOAD') { g.state = 'FSNL'; g.rpm += rej / GT.RATED * 120; } say('LOSS OF GRID - GT load rejection to FSNL'); }
+    if (S.cb.ST) stTrip('LOSS OF GRID');
+  }
+
+  // ---- Fuel gas supply events
+  if (S.fgRamp) {
+    const r = S.fgRamp, d = r.to - S.fgSupply;
+    S.fgSupply += Math.sign(d) * Math.min(Math.abs(d), r.rate * dt);
+    if (Math.abs(d) < 0.01) S.fgRamp = null;
+  }
+
+  // ---- Pumps / feed suction
+  if (!sysRun('CEP') && sysRun('BFP')) {
+    S.cepLossT += dt;
+    if (S.cepLossT > 5) { ['BFPA', 'BFPB'].forEach(k => { if (S.pump[k].run) { S.pump[k].run = false; S.pump[k].trip = true; } }); say('BFP TRIPPED - low suction (no CEP running)'); }
+  } else S.cepLossT = 0;
+
+  // ---- Gas turbine sequence
+  switch (g.state) {
+    case 'OFF':    g.rpm = Math.max(0, g.rpm - 20 * dt); break;
+    case 'CRANK':
+      g.rpm = Math.min(GT.PURGE_RPM, g.rpm + 40 * dt);
+      if (g.rpm >= GT.PURGE_RPM) { g.state = 'PURGE'; g.timer = 20; say('GT purge in progress'); }
+      break;
+    case 'PURGE':
+      g.timer -= dt;
+      if (g.timer <= 0) { g.state = 'IGNITE'; g.timer = 3; say('GT ignition'); }
+      break;
+    case 'IGNITE':
+      g.timer -= dt;
+      if (g.timer <= 0) {
+        if (S.fgSupply - 1 < 18) gtTrip('IGNITION FAILURE');
+        else { g.flame = true; g.state = 'ACCEL'; say('GT flame established - accelerating'); }
+      }
+      break;
+    case 'ACCEL':
+      g.rpm = Math.min(GT.SYNC, g.rpm + 100 * dt);
+      if (g.rpm >= GT.SYNC) { g.state = 'FSNL'; say('GT at full speed no load - close GT breaker to synchronise'); }
+      break;
+    case 'FSNL':   g.rpm += (GT.SYNC - g.rpm) * Math.min(1, dt * 0.6) + noise(0.4); break;
+    case 'LOADED': case 'UNLOAD': g.rpm = S.f * 60; break;
+    case 'COAST':
+      g.rpm = Math.max(0, g.rpm - (6 + 0.03 * g.rpm) * dt);
+      if (g.rpm < 1) { g.state = 'OFF'; g.rpm = 0; say('GT stopped'); }
+      break;
+  }
+  if (S.cb.GT) {
+    const resp = g.fsm ? clamp((50 - S.f) / (50 * 0.04) * GT.RATED, -70, 70) : 0;
+    const cap = GT.RATED * clamp((S.fgP - 16) / 6, 0, 1);
+    const want = g.state === 'UNLOAD' ? 0 : clamp(g.sp + resp, 0, GT.RATED);
+    g.runback = g.state === 'LOADED' && cap < want - 2;
+    const target = Math.min(want, cap);
+    const rate = (Math.abs(resp) > 5 ? 20 : GT.RAMP) * dt;
+    g.mw += clamp(target - g.mw, -rate * (g.runback ? 2 : 1), rate);
+    if (g.state === 'UNLOAD' && g.mw < 5) {
+      S.cb.GT = false; g.mw = 0; g.flame = false; g.state = 'COAST';
+      say('GT unloaded - breaker open, flame out, running down');
+    }
+  } else { g.mw = 0; g.runback = false; }
+  const exT = g.flame ? 380 + 220 * g.mw / GT.RATED : 20;
+  g.exhT += (exT - g.exhT) * Math.min(1, dt / (g.flame ? 8 : 40));
+  S.fgP = S.fgSupply - (g.flame ? 1 + 0.025 * g.mw : 0) + noise(0.03);
+
+  // ---- HRSG
+  const flow = g.flame ? 0.6 + 0.4 * g.mw / GT.RATED : g.rpm / 3000 * 0.3;
+  const Gss = g.flame ? Math.max(0, 156 * (g.exhT - 300) / 300 * flow) : 0;
+  S.gen += (Gss - S.gen) * Math.min(1, dt / 25);
+
+  // ST steam demand
+  let stFlow = 0;
+  if (S.cb.ST) stFlow = S.stValve * 1.3 * S.drumP;
+  else if (['RUNNING UP', 'AT SPEED', 'OS TEST'].includes(st.state) && S.drumP > 15) stFlow = 6;
+
+  // HP bypass to condenser
+  const bpBlocked = S.vac > 30 || !sysRun('CW');
+  const bpSP = S.cb.ST && S.stValve > 0.95 ? 130 : S.pSP;
+  const err = S.drumP - bpSP;
+  if (bpBlocked) { S.bp = 0; S.bpI = 0; }
+  else { S.bpI = clamp(S.bpI + 0.004 * err * dt, 0, 1); S.bp = clamp(0.03 * err + S.bpI, 0, 1); }
+  const bpFlow = S.bp * 1.5 * S.drumP;
+  S.sv = S.drumP > HR.P_SV ? (S.drumP - HR.P_SV) * 12 : 0;
+  const dP = (S.gen - stFlow - bpFlow - S.sv - 0.02 * S.drumP) * 0.08 * dt;
+  S.drumP = Math.max(0, S.drumP + dP);
+  S.stFlow = stFlow; S.bpFlow = bpFlow;
+
+  // drum level with feed control
+  const nb = sysRun('BFP');
+  S.feed = nb && sysRun('CEP') ? clamp(S.gen + 3 * (50 - S.drumL), 0, 190 * nb) : 0;
+  S.drumL = clamp(S.drumL + (S.feed - S.gen) * 0.012 * dt - dP * 0.3, 0, 100);
+
+  const Ts = tsat(S.drumP);
+  const shTarget = S.gen > 3 ? Math.min(g.exhT - 25, 565) : Ts;
+  S.shT += (Math.max(shTarget, Ts) - S.shT) * Math.min(1, dt / 20);
+  S.superheat = S.drumP > 1 ? S.shT - Ts : 0;
+
+  // ---- Condenser
+  const Q = stFlow + bpFlow, cw = sysRun('CW') * 0.5;
+  let vt, tau;
+  if (!S.pump.VAC.run) { vt = 101; tau = 300; }
+  else if (cw === 0) { vt = Q > 2 ? 101 : 8; tau = Q > 2 ? 10 : 20; }
+  else { vt = 4 + Q * 0.02 / cw; tau = 10; }
+  let dv = (vt - S.vac) * Math.min(1, dt / tau);
+  if (dv < 0) dv = Math.max(dv, -2.5 * dt);
+  S.vac = clamp(S.vac + dv, 3, 101);
+
+  // ---- Steam turbine
+  switch (st.state) {
+    case 'STOPPED': st.rpm = Math.max(0, st.rpm - 15 * dt); break;
+    case 'BARRING': st.rpm += (STC.BARRING - st.rpm) * Math.min(1, dt * 0.8); break;
+    case 'RUNNING UP':
+      st.rpm = Math.min(STC.SYNC, st.rpm + STC.RUNUP * dt);
+      if (st.rpm >= STC.SYNC) { st.state = 'AT SPEED'; say('ST at 3000 rpm - close ST breaker to synchronise'); }
+      break;
+    case 'AT SPEED': st.rpm += (STC.SYNC - st.rpm) * Math.min(1, dt * 0.6) + noise(0.4); break;
+    case 'OS TEST':  st.rpm += 30 * dt; break;
+    case 'ON LOAD':  st.rpm = S.f * 60; break;
+    case 'UNLOADING':
+      st.rpm = S.f * 60;
+      if (st.mw < 3) { S.cb.ST = false; st.mw = 0; S.stValve = 0; stCoast(); say('ST unloaded - breaker open, running down'); }
+      break;
+    case 'RUNNING DOWN':
+      st.rpm = Math.max(0, st.rpm - (10 + 0.05 * st.rpm) * dt);
+      if (st.bowPending && st.rpm < 600) { st.bowPending = false; st.ecc = 60; }
+      if (st.rpm <= STC.BARRING + 1) { st.state = 'BARRING'; say('ST on barring gear'); }
+      break;
+  }
+  if (['RUNNING UP', 'AT SPEED', 'OS TEST'].includes(st.state) && S.drumP < 15) { stCoast(); say('ST running down - insufficient steam'); }
+  if (S.cb.ST) {
+    const vt2 = st.state === 'UNLOADING' ? 0 : S.stVT / 100;
+    S.stValve += clamp(vt2 - S.stValve, -0.04 * dt, 0.03 * dt);
+    st.mw = stFlow * 0.93 * clamp(1 - (S.vac - 6) / 60, 0, 1);
+  } else st.mw = 0;
+  if (st.rpm > STC.OS_TRIP) stTrip('OVERSPEED');
+  S.lpT = S.cb.ST && S.drumP < 25 ? S.lpT + dt : 0;
+  if (S.lpT > 3) stTrip('LOW STEAM PRESSURE');
+  if (S.vac > 25 && st.rpm > 600) stTrip('LOW VACUUM');
+  if (S.drumL > HR.L_HI && st.rpm > 600) stTrip('DRUM LEVEL HIGH');
+
+  // eccentricity
+  if (st.rpm > 600) { st.eccValid = false; if (!st.bowPending) st.ecc = 18; }
+  else {
+    st.eccValid = true;
+    if (st.state === 'BARRING') st.ecc += (15 - st.ecc) * Math.min(1, dt / 18);
+    else if (st.rpm < 1) st.ecc += (90 - st.ecc) * Math.min(1, dt / 60);
+  }
+
+  // shaft vibration (1X single-DOF response per bearing) + bearing fault
+  if (st.fault && st.rpm > 1000) st.faultLevel += dt * st.faultRate * (3 + 0.03 * st.faultLevel);
+  let over = null;
+  BRG.forEach((b, i) => {
+    const r = st.rpm / b.crit;
+    const H = r * r / Math.sqrt((1 - r * r) ** 2 + (2 * b.zeta * r) ** 2);
+    let a = st.rpm < 60 ? 2 + (st.eccValid ? st.ecc * 0.15 : 0) : 3 + b.u * H;
+    if (i === FAULT_BRG) a += st.faultLevel * Math.min(1, st.rpm / STC.SYNC);
+    a = Math.max(0, a + noise(1.2));
+    if (S.live[i] != null) a = S.live[i];
+    S.vib[i] = a;
+    S.phase[i] = (Math.atan2(2 * b.zeta * r, 1 - r * r) * 180 / Math.PI + b.ph + noise(1.5) + 360) % 360;
+    if (a > VIB.ALERT) S.latch[i].a = true;
+    if (a > VIB.TRIP) { S.latch[i].t = true; over = over || b.id; }
+  });
+  st.tripTimer = over && st.rpm > 300 ? st.tripTimer + dt : 0;
+  if (st.tripTimer > 1) stTrip('VIBRATION ' + over);
+
+  const mode = (st.state === 'RUNNING UP' || st.state === 'OS TEST') ? 'up' : st.state === 'RUNNING DOWN' ? 'down' : null;
+  if (mode && st.rpm > 60) S.bode[mode][Math.round(st.rpm / 25)] = { rpm: st.rpm, a: S.vib.slice(), p: S.phase.slice() };
+
+  // ---- GT protection from HRSG / fuel
+  if (g.flame && S.fgP < 16) gtTrip('FUEL GAS PRESSURE LOW');
+  if (g.flame && S.drumL < HR.L_LO) gtTrip('HRSG DRUM LEVEL LOW');
+  if (g.flame && S.drumP > HR.P_TRIP) gtTrip('HRSG PRESSURE HIGH');
+
+  // ---- Station output and circuits
+  S.aux = Object.keys(PUMPS).reduce((a, k) => a + (S.pump[k].run ? PUMPS[k].mw : 0), 0) + (g.rpm > 1 ? 1 : 0) + 0.5;
+  S.net = (S.cb.GT ? g.mw : 0) + (S.cb.ST ? st.mw : 0) - S.aux;
+  const nC2 = (S.cct.C1 ? 1 : 0) + (S.cct.C2 ? 1 : 0);
+  if (nC2 === 1 && S.net > CCT_RATING) {
+    S.olT += dt;
+    if (S.olT > 60) { const c = S.cct.C1 ? 'C1' : 'C2'; S.cct[c] = false; S.cctTripped = c; S.olT = 0; say(`CCT ${c[1]} TRIPPED on overload`); }
+  } else S.olT = 0;
+
+  // ---- History (2 Hz, 120 s)
+  S.histTimer += dt;
+  if (S.histTimer >= 0.5) {
+    S.histTimer = 0;
+    S.hist.push({ gt: g.mw, st: st.mw, net: S.net, tgt: S.tgt, f: S.f, b: S.vib.slice() });
+    if (S.hist.length > 240) S.hist.shift();
+  }
+
+  // ---- Alarms
+  setAlarm('GT_TRIP', g.tripped);
+  setAlarm('GT_RB', g.runback);
+  setAlarm('FG_LOW', S.fgP < 22 && (g.flame || g.state !== 'OFF'));
+  setAlarm('HP_HIGH', S.drumP > HR.P_SV);
+  setAlarm('DRUM_LO', S.drumL < 30);
+  setAlarm('DRUM_HI', S.drumL > 70);
+  setAlarm('BFP_TRIP', sysTrip('BFP'));
+  setAlarm('CEP_TRIP', sysTrip('CEP'));
+  setAlarm('CW_TRIP', sysTrip('CW'));
+  setAlarm('VAC_LOW', S.vac > 15 && (S.drumP > 5 || st.rpm > 600));
+  setAlarm('BYP_BLK', bpBlocked && S.drumP > 5);
+  setAlarm('VACP_OFF', !S.pump.VAC.run && S.drumP > 5);
+  setAlarm('ST_TRIP', st.tripped);
+  setAlarm('ST_VIB', S.vib.some(v => v > VIB.ALERT));
+  setAlarm('ST_ECC', st.eccValid && st.ecc > STC.ECC_PERMIT);
+  setAlarm('ROTOR_STAT', st.rpm < 1);
+  setAlarm('F_LOW', S.f < 49.8);
+  setAlarm('F_HIGH', S.f > 50.2);
+  setAlarm('CCT_OL', nC2 > 0 && S.net > CCT_RATING * nC2);
+  setAlarm('CCT_OPEN', nC2 < 2);
+
+  if (S.msgT > 0) S.msgT -= dt;
+  if (S.scn) scnStep(dt);
+}
+
+/* =========================================================================
+   SCENARIOS
+   Each: name, init ('cold' | hot GT MW), setup(), brief, events [{at, run}],
+   obj [{text, check, hold}], fail [{text, check}]
+   ========================================================================= */
+const near = (v, tgt, tol) => Math.abs(v - tgt) <= (tol || 10);
+const T = () => S.scn.t;
+
+const SCENARIOS = [
+  {
+    name: 'Cold start', init: 'cold',
+    brief: 'The station is shut down with the ST on barring. Bring auxiliaries into service, start and synchronise the GT, warm the HRSG, run up and load the ST, then raise export to 350 MW.',
+    obj: [
+      { text: 'Vacuum below 15 kPa (CW + vacuum pump)', check: () => S.vac < 15 },
+      { text: 'Condensate and feed pumps running', check: () => sysRun('CEP') > 0 && sysRun('BFP') > 0 },
+      { text: 'GT synchronised', check: () => S.cb.GT },
+      { text: 'ST synchronised', check: () => S.cb.ST },
+      { text: 'Export ≥ 350 MW for 10 s', check: () => S.net >= 350, hold: 10 }
+    ],
+    fail: [{ text: 'GT tripped', check: () => S.gt.tripped && S.gt.cause !== 'MANUAL' },
+           { text: 'ST tripped', check: () => S.st.tripped && S.st.cause !== 'MANUAL' }]
+  },
+  {
+    name: 'Dispatch', init: 200,
+    brief: 'Station at part load. Grid control will issue dispatch instructions. Meet each target within ±10 MW of net export. Remember the ST follows the GT with a lag.',
+    events: [
+      { at: 5, run: () => { S.tgt = 390; say('GRID CONTROL: increase net export to 390 MW'); } },
+      { at: 150, run: () => { S.tgt = 300; say('GRID CONTROL: reduce net export to 300 MW'); } }
+    ],
+    obj: [
+      { text: 'Hold 390 MW ±10 for 20 s', check: () => T() < 150 && near(S.net, 390), hold: 20 },
+      { text: 'Hold 300 MW ±10 for 20 s', check: () => T() >= 150 && near(S.net, 300), hold: 20 }
+    ],
+    fail: [{ text: 'A unit tripped', check: () => S.gt.tripped || S.st.tripped }]
+  },
+  {
+    name: 'GT trip', init: 260,
+    brief: 'Station at high load. Expect a gas turbine trip. Secure the steam turbine before steam pressure collapses, then return the GT to service.',
+    events: [{ at: 20, run: () => gtTrip('FLAME FAILURE') }],
+    obj: [
+      { text: 'ST off line without a low-pressure trip', check: () => T() > 20 && !S.cb.ST && S.st.cause !== 'LOW STEAM PRESSURE' },
+      { text: 'ST on barring', check: () => T() > 20 && S.st.state === 'BARRING' },
+      { text: 'GT trip reset and GT restarted', check: () => T() > 25 && !S.gt.tripped && S.gt.rpm > 600 },
+      { text: 'GT resynchronised', check: () => T() > 25 && S.cb.GT }
+    ],
+    fail: [{ text: 'ST tripped on low steam pressure', check: () => S.st.cause === 'LOW STEAM PRESSURE' }]
+  },
+  {
+    name: 'BFP trip', init: 260,
+    setup: () => { S.autoStby = false; },
+    brief: 'Station at high load. Standby auto-start is OUT OF SERVICE on the feed pumps. Watch the drum level.',
+    events: [{ at: 15, run: () => pumpTrip('BFPA', 'motor protection') }],
+    obj: [
+      { text: 'Standby BFP started', check: () => S.pump.BFPB.run },
+      { text: 'Drum level back to 40-60 %', check: () => S.drumL > 40 && S.drumL < 60 && sysRun('BFP') > 0 && T() > 15, hold: 10 },
+      { text: 'All alarms acknowledged', check: () => T() > 16 && allAcked() }
+    ],
+    fail: [{ text: 'HRSG tripped the GT on low drum level', check: () => S.gt.cause === 'HRSG DRUM LEVEL LOW' }]
+  },
+  {
+    name: 'Condenser vacuum', init: 260,
+    brief: 'Station at high load. A cooling water problem is developing. Protect condenser vacuum and keep the ST on line.',
+    events: [
+      { at: 15, run: () => pumpTrip('CWA', 'motor overload') },
+      { at: 35, run: () => pumpTrip('VAC', 'seal water failure') }
+    ],
+    obj: [
+      { text: 'Vacuum pump restarted', check: () => T() > 35 && S.pump.VAC.run },
+      { text: 'CW pump A restarted', check: () => T() > 15 && S.pump.CWA.run },
+      { text: 'Vacuum below 10 kPa for 10 s', check: () => T() > 40 && S.vac < 10, hold: 10 },
+      { text: 'ST still on line at 2 min', check: () => T() > 120 && S.cb.ST }
+    ],
+    fail: [{ text: 'ST tripped on low vacuum', check: () => S.st.cause === 'LOW VACUUM' }]
+  },
+  {
+    name: 'Fuel gas low', init: 260,
+    brief: 'Station at high load. The gas network reports a pressure problem upstream. Manage the GT through the event and restore load afterwards.',
+    events: [
+      { at: 20, run: () => { S.fgRamp = { to: 23, rate: 0.4 }; say('GAS CONTROL: supply pressure falling'); } },
+      { at: 200, run: () => { S.fgRamp = { to: 36, rate: 0.3 }; say('GAS CONTROL: supply pressure recovering'); } }
+    ],
+    obj: [
+      { text: 'GT setpoint below runback limit (no runback)', check: () => T() > 40 && T() < 200 && !S.gt.runback && S.gt.sp <= 180, hold: 5 },
+      { text: 'After recovery, GT back to ≥ 250 MW', check: () => T() > 220 && S.gt.mw >= 250 },
+      { text: 'GT on line throughout', check: () => T() > 230 && S.cb.GT }
+    ],
+    fail: [{ text: 'GT tripped on low fuel gas pressure', check: () => S.gt.cause === 'FUEL GAS PRESSURE LOW' }]
+  },
+  {
+    name: 'Frequency event', init: 220,
+    brief: 'Station at 220 MW GT with frequency sensitive mode (FSM) on. A large generator elsewhere is about to trip, followed later by a demand loss. Support the grid.',
+    events: [
+      { at: 15, run: () => { S.fT = 49.5; say('GRID: large infeed loss - frequency falling'); } },
+      { at: 75, run: () => { S.fT = 50; } },
+      { at: 120, run: () => { S.fT = 50.4; say('GRID: demand loss - frequency rising'); } },
+      { at: 170, run: () => { S.fT = 50; } }
+    ],
+    obj: [
+      { text: 'GT gives ≥ +40 MW response on low frequency', check: () => T() > 15 && T() < 80 && S.gt.mw >= S.gt.sp + 40 },
+      { text: 'GT reduces ≥ 20 MW on high frequency', check: () => T() > 120 && T() < 175 && S.gt.mw <= S.gt.sp - 20 },
+      { text: 'No trips, FSM still on at 3 min', check: () => T() > 180 && S.gt.fsm && S.cb.GT && S.cb.ST }
+    ],
+    fail: [{ text: 'FSM switched off during the event', check: () => T() > 10 && T() < 180 && !S.gt.fsm },
+           { text: 'A unit tripped', check: () => S.gt.tripped || S.st.tripped }]
+  },
+  {
+    name: 'Grid circuit loss', init: 270,
+    brief: 'Station near full output on two 400 kV circuits, each rated 300 MW. Protect the remaining circuit if one is lost.',
+    events: [
+      { at: 15, run: () => { S.cct.C1 = false; S.cctLock.C1 = true; say('CCT 1 TRIPPED - protection operated, under investigation'); } },
+      { at: 90, run: () => { S.cctLock.C1 = false; say('GRID CONTROL: CCT 1 released - you may reclose'); } }
+    ],
+    obj: [
+      { text: 'Export below 300 MW within 60 s', check: () => T() > 15 && T() < 75 && S.net < CCT_RATING },
+      { text: 'CCT 1 reclosed when released', check: () => T() > 90 && S.cct.C1 },
+      { text: 'Export back above 380 MW for 10 s', check: () => T() > 90 && S.net > 380, hold: 10 }
+    ],
+    fail: [{ text: 'CCT 2 tripped on overload', check: () => S.cctTripped === 'C2' }]
+  },
+  {
+    name: 'ST bearing fault', init: 260,
+    setup: () => { S.st.faultRate = 0.4; },
+    brief: 'Station at high load. Keep an eye on the PCMS and CM workstation. Act before machinery protection has to.',
+    events: [{ at: 20, run: () => { S.st.fault = true; } }],
+    obj: [
+      { text: 'ST VIB ALERT acknowledged', check: () => S.alarms.ST_VIB.active && S.alarms.ST_VIB.acked },
+      { text: 'ST taken off line before PCMS trip', check: () => T() > 20 && !S.cb.ST && !S.st.tripped },
+      { text: 'GT kept on load, steam on bypass', check: () => S.cb.GT && !S.cb.ST && S.bp > 0.2, hold: 10 },
+      { text: 'ST on barring', check: () => T() > 20 && S.st.state === 'BARRING' }
+    ],
+    fail: [{ text: 'PCMS tripped the ST on vibration', check: () => S.st.cause.startsWith('VIB') }]
+  },
+  { name: 'Free play (hot)', init: 260, brief: 'Station at high load, no scripted events. Practise anything: shutdowns, overspeed tests, load changes.', obj: [] }
+];
+
+function loadScenario(i) {
+  const sc = SCENARIOS[i];
+  S = makeState(sc.init !== 'cold');
+  if (sc.init !== 'cold') {
+    S.gt.sp = sc.init; S.gt.mw = sc.init;
+    for (let k = 0; k < 1500; k++) stepPlant(0.1);     // settle the plant
+    S.hist = [];
+  }
+  if (sc.setup) sc.setup();
+  ackAll();
+  S.scn = { i, t: 0, done: sc.obj.map(() => false), hold: sc.obj.map(() => 0), fired: [], failed: '', complete: false, endT: 0 };
+  S.msg = 'Scenario: ' + sc.name; S.msgT = 6;
+}
+
+function scnStep(dt) {
+  const c = S.scn, sc = SCENARIOS[c.i];
+  c.t += dt;
+  (sc.events || []).forEach((e, k) => { if (!c.fired[k] && c.t >= e.at) { c.fired[k] = true; e.run(); } });
+  if (c.complete) return;
+  sc.obj.forEach((o, k) => {
+    if (c.done[k]) return;
+    if (o.check()) { c.hold[k] += dt; if (c.hold[k] >= (o.hold || 0)) c.done[k] = true; }
+    else c.hold[k] = 0;
+  });
+  if (!c.failed) (sc.fail || []).forEach(f => { if (!c.failed && f.check()) { c.failed = f.text; say('SCENARIO FAILED: ' + f.text); } });
+  if (sc.obj.length && c.done.every(Boolean)) {
+    c.complete = true; c.endT = c.t;
+    say(`SCENARIO COMPLETE in ${fmtTime(c.t)}${c.failed ? ' (with a failure)' : ''}`);
+  }
+}
+function fmtTime(t) { const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, '0')}`; }
+
+/* ---- Live data / console hook ----
+   controlRoom.setBearing(2, 87)   // override ST bearing B2 (µm pk-pk); null = simulated
+   controlRoom.load(0)             // load scenario by index
+   MQTT over wss:// can feed setBearing() - see earlier versions for an example. */
+window.controlRoom = {
+  get state() { return S; },
+  setBearing(n, v) { S.live[n - 1] = (v == null || isNaN(v)) ? null : v; },
+  load: loadScenario, gt: gtCmd, st: stCmd, pump: pumpCmd, breaker: breakerCmd
+};
+
+/* =========================================================================
+   STATION MANUAL (fictional station, illustrative values)
+   Block syntax: '# ' heading, '- ' bullet, 'N. ' step, '|a|b' table row, else paragraph
+   ========================================================================= */
+const MANUAL = [
+  { title: 'Contents', body: [] },
+  { title: 'Station overview', body: [
+    'Kestrel Bay is a fictional single-shaft-pair combined cycle gas turbine (CCGT) station used for operator training.',
+    '# Main plant',
+    '- G1: gas turbine generator, 280 MW at base load.',
+    '- HRSG: heat recovery steam generator with one HP drum. GT exhaust raises steam for the ST.',
+    '- G2: condensing steam turbine generator, about 145 MW. Shaft vibration is protected by the PCMS (left of the desk) and analysed on the CM workstation (right).',
+    '- HP bypass: dumps steam to the condenser when the ST cannot take it.',
+    '- Condenser: cooled by two 50 % CW pumps, air removed by the vacuum pump.',
+    '- Feed: two 100 % condensate extraction pumps (CEP) and two 100 % boiler feed pumps (BFP).',
+    '- Two 400 kV grid circuits, each rated 300 MW.',
+    '# Conventions',
+    '- RED = running / closed. GREEN = stopped / open. Flashing amber = tripped.',
+    '- Net export = GT + ST - auxiliary load (about 10 MW).',
+    '- Time is compressed: a cold start takes about 5 minutes at x1. Use the sim speed buttons to go faster.',
+    '- Sound starts on your first tap. The SOUND button cycles volume. The alarm horn sounds until alarms are acknowledged: a steady pulse for warnings, a two-tone yelp for critical alarms.'
+  ]},
+  { title: 'Operating limits', body: [
+    '|GT load|40 - 280 MW, ramp 8 MW/s',
+    '|Fuel gas pressure|Start > 22 bar. Runback below 22 bar. Trip < 16 bar',
+    '|HP drum pressure|Normal ≤ 130 bar. Safety valve 145. HRSG trips GT at 155',
+    '|Drum level|Normal 50 %. Alarm < 30 / > 70. GT trip < 15. ST trip > 85',
+    '|HP steam temperature|≤ 565 °C',
+    '|Condenser vacuum|Alarm > 15 kPa a. ST trip > 25. Bypass blocked > 30',
+    '|ST steam pressure|Run-up ≥ 40 bar. Trip < 25 bar on load (3 s)',
+    '|ST superheat|≥ 50 °C before run-up',
+    '|ST eccentricity|< 35 µm before run-up',
+    '|ST shaft vibration|Alert 150 µm pk-pk. Trip 250 µm for 1 s',
+    '|ST overspeed|Trip 3300 rpm (110 %)',
+    '|Grid frequency|Operational 49.8 - 50.2 Hz',
+    '|Grid circuits|300 MW each. Overload trip after 60 s'
+  ]},
+  { title: 'Cold start 1: auxiliaries', body: [
+    'Start from the bottom of the cycle and work up. Pumps can be started from the process mimic or the BOP desk panel.',
+    '1. Check both 400 kV circuits are closed on the electrical mimic.',
+    '2. Start CW pump A and CW pump B.',
+    '3. Start the vacuum pump. Wait for condenser pressure below 15 kPa a. The HP bypass is available below 20 kPa a.',
+    '4. Start CEP A, then BFP A. A BFP cannot start without a CEP running.',
+    '5. Check drum level settles at 40 - 60 % in automatic.',
+    '6. Leave AUTO STANDBY selected so standby pumps start on a trip.',
+    '7. Confirm the ST is on barring with eccentricity below 35 µm.'
+  ]},
+  { title: 'Cold start 2: gas turbine', body: [
+    'GT START checks the permissives shown on the GT monitor. If one is missing the reason appears in the message line.',
+    '# Start sequence',
+    '1. CRANK: static frequency converter turns the GT to 700 rpm.',
+    '2. PURGE: 20 s air purge of the GT and HRSG.',
+    '3. IGNITE: flame detected, then ACCEL to 3000 rpm.',
+    '4. FSNL: full speed no load. Close the GT breaker (electrical mimic or electrical desk panel). The sync check allows ±20 rpm.',
+    '5. The GT loads at 8 MW/s to its setpoint. A setpoint of 150 MW is a good first hold point.',
+    '# HRSG warm-up',
+    'Drum pressure rises as the HRSG heats. The HP bypass holds pressure at the P SP (default 50 bar) and dumps steam to the condenser. Watch vacuum and drum level.'
+  ]},
+  { title: 'Cold start 3: steam turbine', body: [
+    '# Run-up permissives',
+    '- On barring, eccentricity < 35 µm',
+    '- Drum pressure ≥ 40 bar, superheat ≥ 50 °C',
+    '- Vacuum < 15 kPa a, no ST trip latched',
+    '# Procedure',
+    '1. Press RUN UP. The rotor passes its critical speeds around 1150 - 1750 rpm. Watch the Bode plot on the CM workstation.',
+    '2. At 3000 rpm close the ST breaker.',
+    '3. ST control valves ramp to the valve target (100 %) at 3 %/s. The bypass closes as the ST takes the steam, then pressure slides with GT load.',
+    'Load the GT to at least 100 MW before loading the ST. With too little steam, pressure can fall below 25 bar and trip the ST.',
+    '4. Raise the GT setpoint towards base load. The ST follows with about a 30 s lag.'
+  ]},
+  { title: 'Normal operation & dispatch', body: [
+    'Station output is controlled through the GT setpoint. Each 1 MW on the GT gives roughly 1.5 MW of station output once the HRSG catches up.',
+    '# Dispatch',
+    'Grid control instructions appear in the message line and as a target on the station trend. Aim for ±10 MW. Allow for the ST lag: overshoot slightly with the GT, then trim back.',
+    '# Frequency sensitive mode (FSM)',
+    'With FSM on, the GT responds to frequency with 4 % droop: at 49.5 Hz it adds about 70 MW, limited by base load and any runback. Keep FSM on unless instructed. Leave headroom below 280 MW if you are holding reserve.',
+    '# Things to watch',
+    '- Drum level 40 - 60 %, pressure ≤ 130 bar',
+    '- Vacuum < 10 kPa a with both CW pumps',
+    '- ST vibration trends on the CM workstation'
+  ]},
+  { title: 'Shutdown', body: [
+    '1. Reduce the GT setpoint to about 120 MW.',
+    '2. ST RUN DOWN: valves close, the bypass takes the steam, the breaker opens below 3 MW and the ST coasts to barring.',
+    '3. Expect eccentricity to rise when the hot rotor reaches barring. Keep it on barring until it falls below 35 µm.',
+    '4. GT STOP: the GT unloads, the breaker opens, the flame goes out and the GT runs down.',
+    '5. Keep CW, vacuum and feed pumps running until drum pressure has fallen. Then stop BFPs, CEPs, the vacuum pump and CW pumps.',
+    'Never stop barring on a hot ST rotor. A stationary hot rotor bows and eccentricity climbs, which blocks the next run-up.'
+  ]},
+  { title: 'Alarms: GT and fuel gas', body: [
+    '# GT TRIP',
+    '1. Steam production collapses over about 30 s. Press ST RUN DOWN at once to unload the ST before it trips on low steam pressure.',
+    '2. Confirm the ST reaches barring.',
+    '3. Find the cause (message line, GT monitor). Press GT RESET.',
+    '4. When permissives are healthy, restart the GT and resynchronise. Restart the ST once steam conditions allow.',
+    '# FUEL GAS PRESS LOW / GT RUNBACK',
+    '1. The GT runs back automatically to protect against a low pressure trip at 16 bar.',
+    '2. Lower the GT setpoint below the runback limit so the GT is in control, not the runback.',
+    '3. Inform grid control of reduced output.',
+    '4. When supply pressure is back above 26 bar at the GT, restore load.'
+  ]},
+  { title: 'Alarms: feedwater & drum', body: [
+    '# BFP TRIP',
+    'At base load the drum level falls about 2 % per second. The standby BFP starts automatically if AUTO STANDBY is on.',
+    '1. If it does not, start the standby BFP immediately.',
+    '2. If level falls below 25 % and is still falling, cut GT load to reduce evaporation.',
+    '3. The HRSG trips the GT at 15 %.',
+    '# CEP TRIP',
+    'The BFPs lose suction and trip after 5 s. Start the standby CEP first, then any tripped BFP.',
+    '# DRUM LEVEL HIGH',
+    'Above 85 % the ST trips to prevent water carry-over. Check feed pumps and reduce feed.',
+    '# HP PRESS HIGH',
+    'The safety valve lifts at 145 bar and the HRSG trips the GT at 155 bar. Lower P SP to open the bypass, or reduce GT load.'
+  ]},
+  { title: 'Alarms: condenser & CW', body: [
+    '# COND VACUUM LOW',
+    '1. Check the vacuum pump and both CW pumps are running. Restart any that have tripped.',
+    '2. With one CW pump, vacuum settles near 10 kPa a at base load. This is acceptable.',
+    '3. If vacuum keeps falling, reduce GT load to cut steam to the condenser.',
+    'The ST trips at 25 kPa a. Above 30 kPa a the bypass is blocked. If the ST is also off line the steam has nowhere to go: reduce GT load immediately.',
+    '# VAC PUMP OFF',
+    'Without air extraction, vacuum decays slowly over a few minutes. Restart the pump.',
+    '# CW PUMP TRIP',
+    'Restart the pump. If it will not restart, hold load and monitor vacuum.'
+  ]},
+  { title: 'Alarms: ST vibration & PCMS', body: [
+    'The PCMS protects the ST: four shaft vibration channels (B1 - B4), speed and eccentricity. LEDs latch until RESET.',
+    '# ST VIB ALERT',
+    '1. Open the CM workstation. On TRENDS find which bearing and how fast it is rising.',
+    '2. Use BODE and POLAR to compare the 1X amplitude and phase with the last run-up.',
+    '3. A steady climb on one bearing means act now: ST RUN DOWN before the 250 µm trip.',
+    '4. The GT can stay on load with steam on the bypass.',
+    '5. After run-down keep the ST on barring, investigate, then RESET the PCMS.',
+    '# Overspeed test',
+    'Only at 3000 rpm with the ST breaker open. Speed rises at 30 rpm/s and the protection should trip at 3300 rpm. If speed exceeds 3350 rpm press TRIP.'
+  ]},
+  { title: 'Alarms: grid', body: [
+    '# GRID FREQ LOW / HIGH',
+    'FSM responds automatically. Do not switch it off. Avoid setpoint changes until frequency recovers unless grid control asks.',
+    '# GRID CCT OPEN / CIRCUIT OVERLOAD',
+    'With one circuit, export is limited to 300 MW. The remaining circuit trips after 60 s of overload.',
+    '1. Reduce the GT setpoint at once. Aim for about 280 MW net to allow for the ST lag.',
+    '2. Reclose the lost circuit only when grid control releases it.',
+    '3. Restore load.',
+    '# LOSS OF GRID',
+    'The GT breaker opens and the GT holds full speed no load. The ST trips. Reclose a circuit when available, resynchronise the GT, then restart the ST from barring.'
+  ]},
+  { title: 'Scenarios & instructor station', body: [
+    'The instructor station is behind you on the left. Pick a scenario to reset the plant to its starting condition. The brief, objectives and timer show there and on the small panel beside this manual.',
+    '- Objectives tick off as you achieve them. Some must be held for a time.',
+    '- A failure is recorded but the scenario keeps running so you can recover.',
+    '- Sim speed x1 / x2 / x4 is on the instructor station and the electrical desk panel.',
+    '# Scenarios',
+    '- Cold start, Dispatch, GT trip, BFP trip, Condenser vacuum, Fuel gas low, Frequency event, Grid circuit loss, ST bearing fault, Free play.',
+    'Use this manual during any scenario. The relevant alarm response pages are listed in the contents.'
+  ]}
+];
+
+/* =========================================================================
+   DRAWING HELPERS
+   ========================================================================= */
+const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+const C = {
+  bg: '#0b1118', frame: '#1f2d3a', dim: '#7f93a6', text: '#e6eef5',
+  live: '#e8f1ff', dead: '#3a4652', closed: '#e5383b', open: '#2ecc71',
+  warn: '#d68910', crit: '#c0392b', track: '#22303d', accent: '#4fc3f7', ok: '#2e7d5b', on: '#1f6f8b',
+  steam: '#ff8a65', water: '#4fc3f7', gas: '#ffd54f', cw: '#81d4fa'
+};
+
+function panelBg(ctx, w, h, title, size) {
+  ctx.fillStyle = C.bg; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = C.frame; ctx.lineWidth = 4; ctx.strokeRect(2, 2, w - 4, h - 4);
+  if (title) {
+    ctx.fillStyle = C.dim; ctx.font = `bold ${size || 20}px ${FONT}`;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top'; ctx.fillText(title, 14, 11);
+  }
+}
+function line(ctx, x1, y1, x2, y2, col, w) {
+  ctx.strokeStyle = col; ctx.lineWidth = w; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+function path(ctx, pts, col, w) {
+  ctx.strokeStyle = col; ctx.lineWidth = w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
+}
+function text(ctx, s, x, y, size, col, align, weight) {
+  ctx.fillStyle = col; ctx.font = `${weight || 'bold'} ${size}px ${FONT}`;
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+}
+function poly(ctx, pts) {
+  ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+}
+function wrap(ctx, str, maxW, font) {
+  ctx.font = font;
+  const lines = []; let cur = '';
+  str.split(' ').forEach(w => {
+    const t = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t;
+  });
+  if (cur) lines.push(cur);
+  return lines;
+}
+function para(ctx, str, x, y, maxW, size, col, lh, weight) {
+  const f = `${weight || 'normal'} ${size}px ${FONT}`, ls = wrap(ctx, str, maxW, f);
+  ctx.fillStyle = col; ctx.font = f; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ls.forEach((l, i) => ctx.fillText(l, x, y + i * lh));
+  return y + ls.length * lh;
+}
+function breaker(ctx, x, y, closed, s) {
+  s = s || 36;
+  ctx.lineWidth = 5;
+  if (closed) { ctx.fillStyle = C.closed; ctx.fillRect(x - s / 2, y - s / 2, s, s); }
+  else { ctx.fillStyle = C.bg; ctx.fillRect(x - s / 2, y - s / 2, s, s); ctx.strokeStyle = C.open; ctx.strokeRect(x - s / 2, y - s / 2, s, s); }
+}
+function button(ctx, r, label, o) {
+  o = o || {};
+  const en = o.enabled !== false, size = o.size || 16;
+  ctx.fillStyle = !en ? '#18212a' : o.on ? (o.onCol || C.on) : (o.col || '#2c3e50');
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  if (o.on) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.strokeRect(r.x + 1.5, r.y + 1.5, r.w - 3, r.h - 3); }
+  const ls = label.split('\n');
+  ls.forEach((l, i) => text(ctx, l, r.x + r.w / 2, r.y + r.h / 2 + (i - (ls.length - 1) / 2) * (size + 3), size, en ? '#fff' : '#4d5a66', 'center'));
+}
+function inRect(x, y, r) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+function hitRect(list, x, y) { return list.find(r => inRect(x, y, r)); }
+function axes(ctx, x0, y0, x1, y1, max, ticks, min) {
+  min = min || 0;
+  ctx.fillStyle = '#070c11'; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  ticks.forEach(v => {
+    const y = y1 - ((v - min) / (max - min)) * (y1 - y0);
+    line(ctx, x0, y, x1, y, '#1a2631', 1);
+    text(ctx, String(v), x0 - 6, y, 13, C.dim, 'right', 'normal');
+  });
+}
+function trace(ctx, vals, x0, y0, x1, y1, max, n, col, dash, min) {
+  min = min || 0;
+  const pts = vals.map((v, i) => v == null ? null : [x1 - (vals.length - 1 - i) * (x1 - x0) / (n - 1), y1 - (clamp(v, min, max) - min) / (max - min) * (y1 - y0)]);
+  ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  if (dash) ctx.setLineDash(dash);
+  ctx.beginPath(); let pen = false;
+  pts.forEach(p => { if (!p) { pen = false; return; } pen ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); pen = true; });
+  ctx.stroke(); ctx.setLineDash([]);
+}
+function hline(ctx, x0, x1, y, col, label) {
+  ctx.setLineDash([8, 6]); line(ctx, x0, y, x1, y, col, 1.5); ctx.setLineDash([]);
+  if (label) text(ctx, label, x1 - 4, y - 9, 12, col, 'right');
+}
+function vibCol(v) { return v > VIB.TRIP ? C.crit : v > VIB.ALERT ? C.warn : C.ok; }
+function dial(ctx, cx, cy, r, v, min, max, label, valText, okLo, okHi, mark) {
+  const a0 = 0.75 * Math.PI, a1 = 2.25 * Math.PI, A = x => a0 + clamp((x - min) / (max - min), 0, 1) * (a1 - a0);
+  const ok = v >= okLo && v <= okHi;
+  ctx.lineCap = 'butt';
+  ctx.lineWidth = r * 0.14; ctx.strokeStyle = C.track;
+  ctx.beginPath(); ctx.arc(cx, cy, r, a0, a1); ctx.stroke();
+  ctx.strokeStyle = ok ? C.accent : C.warn;
+  ctx.beginPath(); ctx.arc(cx, cy, r, a0, A(v)); ctx.stroke();
+  for (let i = 0; i <= 10; i++) {
+    const a = a0 + (i / 10) * (a1 - a0), r1 = r * 0.84, r2 = r * (i % 5 ? 0.74 : 0.66);
+    line(ctx, cx + r1 * Math.cos(a), cy + r1 * Math.sin(a), cx + r2 * Math.cos(a), cy + r2 * Math.sin(a), '#4a5a68', 2);
+  }
+  if (mark != null) { const a = A(mark); line(ctx, cx + r * 0.86 * Math.cos(a), cy + r * 0.86 * Math.sin(a), cx + r * 1.14 * Math.cos(a), cy + r * 1.14 * Math.sin(a), C.gas, 4); }
+  const a = A(v);
+  line(ctx, cx, cy, cx + r * 0.72 * Math.cos(a), cy + r * 0.72 * Math.sin(a), '#fff', 4);
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(cx, cy, r * 0.09, 0, 2 * Math.PI); ctx.fill();
+  text(ctx, valText, cx, cy + r * 0.52, Math.round(r * 0.3), ok ? C.text : C.warn, 'center');
+  text(ctx, label, cx, cy + r + r * 0.2, Math.round(r * 0.22), C.dim, 'center');
+}
+function checklist(ctx, items, x, y, lh, size) {
+  items.forEach(([t, ok], i) => {
+    text(ctx, ok ? '✓' : '✗', x, y + i * lh, size + 2, ok ? C.open : C.closed);
+    text(ctx, t, x + size + 8, y + i * lh, size, ok ? C.text : C.dim, 'left', 'normal');
+  });
+}
+function msgLine(ctx, w, h) {
+  if (S.msgT > 0) text(ctx, S.msg, w / 2, h - 20, 15, C.text, 'center', 'normal');
+}
+
+/* =========================================================================
+   PANELS: draw(ctx, w, h, t) and optional click(x, y)
+   ========================================================================= */
+const PANELS = {};
+
+/* ---------------- Process mimic (1331 x 563) ---------------- */
+function pumpIcon(ctx, x, y, id, t, rects) {
+  const p = S.pump[id], flash = Math.floor(t / 300) % 2;
+  ctx.lineWidth = 4;
+  ctx.fillStyle = p.run ? C.closed : p.trip ? (flash ? C.warn : C.bg) : C.bg;
+  ctx.strokeStyle = p.run ? C.closed : p.trip ? C.warn : C.open;
+  ctx.beginPath(); ctx.arc(x, y, 20, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = p.run ? '#fff' : ctx.strokeStyle;
+  ctx.beginPath(); ctx.moveTo(x - 8, y - 10); ctx.lineTo(x + 12, y); ctx.lineTo(x - 8, y + 10); ctx.closePath(); ctx.fill();
+  text(ctx, PUMPS[id].label, x, y + 34, 15, C.text, 'center');
+  rects.push({ x: x - 34, y: y - 30, w: 68, h: 76, id });
+}
+PANELS.process = {
+  rects: [],
+  draw(ctx, w, h, t) {
+    const g = S.gt, st = S.st, rects = [];
+    panelBg(ctx, w, h, 'PROCESS  ·  GT / HRSG / ST WATER-STEAM CYCLE', 24);
+    const steamOn = S.drumP > 5, sCol = steamOn ? C.steam : C.dead, wCol = S.feed > 1 ? C.water : C.dead;
+    // fuel gas
+    path(ctx, [[226, 92], [226, 232]], g.flame ? C.gas : C.dead, 5);
+    text(ctx, `FUEL GAS ${S.fgP.toFixed(1)} bar`, 238, 98, 17, S.fgP < 22 ? C.warn : C.gas);
+    // GT shaft, generator, compressor, combustor, turbine
+    line(ctx, 40, 280, 380, 280, g.rpm > 5 ? C.accent : '#6b7884', 5);
+    ctx.lineWidth = 4; ctx.strokeStyle = g.rpm > 2500 ? C.live : C.dead; ctx.fillStyle = C.bg;
+    ctx.beginPath(); ctx.arc(52, 280, 28, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+    text(ctx, 'G1', 52, 280, 16, C.text, 'center');
+    ctx.fillStyle = '#2b3a48'; ctx.strokeStyle = '#5d7387'; ctx.lineWidth = 2;
+    poly(ctx, [[96, 196], [196, 228], [196, 332], [96, 364]]);
+    poly(ctx, [[256, 228], [356, 196], [356, 364], [256, 332]]);
+    ctx.fillStyle = g.flame ? '#5a2a10' : '#2b3a48'; poly(ctx, [[198, 236], [254, 236], [254, 324], [198, 324]]);
+    if (g.flame) { ctx.fillStyle = '#ff9800'; ctx.strokeStyle = '#ffcc80'; poly(ctx, [[212, 300], [226, 252], [240, 300]]); }
+    text(ctx, 'COMP', 146, 280, 14, C.text, 'center'); text(ctx, 'TURB', 306, 280, 14, C.text, 'center');
+    text(ctx, `GT  ${g.state}${g.tripped ? ' · TRIPPED' : ''}`, 96, 392, 18, g.tripped ? C.closed : C.text);
+    text(ctx, `${g.rpm.toFixed(0)} rpm   ${g.mw.toFixed(0)} MW`, 96, 416, 17, C.accent, 'left', 'normal');
+    text(ctx, `EXH ${g.exhT.toFixed(0)} °C`, 300, 176, 16, C.dim);
+    // exhaust duct + HRSG + stack
+    ctx.fillStyle = '#26323d'; ctx.strokeStyle = '#5d7387';
+    poly(ctx, [[356, 210], [420, 170], [420, 450], [356, 350]]);
+    ctx.fillStyle = '#1b252f'; poly(ctx, [[420, 150], [700, 150], [700, 470], [420, 470]]);
+    ctx.fillStyle = '#26323d'; poly(ctx, [[700, 76], [740, 76], [740, 200], [700, 200]]);
+    text(ctx, 'HRSG', 560, 448, 18, C.dim, 'center');
+    [['SH', 462, sCol], ['EVAP', 560, steamOn ? '#ffab91' : C.dead], ['ECO', 650, wCol]].forEach(([n, x, col]) => {
+      const pts = []; for (let k = 0; k <= 10; k++) pts.push([x + (k % 2 ? 18 : -18), 180 + k * 22]);
+      path(ctx, pts, col, 3); text(ctx, n, x, 418, 13, C.dim, 'center');
+    });
+    // drum with level
+    ctx.fillStyle = '#0f171f'; ctx.strokeStyle = '#8aa1b4'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(500, 92, 120, 40, 18); ctx.fill(); ctx.stroke();
+    ctx.save(); ctx.beginPath(); ctx.roundRect(500, 92, 120, 40, 18); ctx.clip();
+    ctx.fillStyle = S.drumL < 30 || S.drumL > 70 ? C.warn : '#1e88e5';
+    ctx.fillRect(500, 132 - S.drumL / 100 * 40, 120, S.drumL / 100 * 40); ctx.restore();
+    text(ctx, `DRUM ${S.drumP.toFixed(0)} bar · ${S.drumL.toFixed(0)} %`, 560, 74, 16, C.text, 'center');
+    line(ctx, 560, 132, 560, 150, wCol, 3);
+    // HP steam line, ST valve, bypass
+    path(ctx, [[462, 150], [462, 60], [940, 60], [940, 120]], sCol, 6);
+    text(ctx, `HP STEAM ${S.shT.toFixed(0)} °C · ${S.gen.toFixed(0)} kg/s`, 756, 46, 16, steamOn ? C.steam : C.dim);
+    const valve = (x, y, open, lab) => {
+      ctx.fillStyle = open > 0.02 ? C.closed : C.bg; ctx.strokeStyle = open > 0.02 ? C.closed : C.open; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(x - 14, y - 10); ctx.lineTo(x + 14, y + 10); ctx.lineTo(x + 14, y - 10); ctx.lineTo(x - 14, y + 10); ctx.closePath(); ctx.fill(); ctx.stroke();
+      text(ctx, `${lab} ${(open * 100).toFixed(0)} %`, x + 22, y, 15, C.text);
+    };
+    path(ctx, [[820, 60], [820, 392]], S.bpFlow > 1 ? C.steam : C.dead, 4);
+    valve(820, 230, S.bp, 'BYPASS');
+    valve(940, 92, S.cb.ST ? S.stValve : (S.stFlow > 0 ? 0.05 : 0), 'ST CV');
+    // ST
+    line(ctx, 960, 180, 1240, 180, st.rpm > 5 ? C.accent : '#6b7884', 5);
+    ctx.fillStyle = '#2b3a48'; ctx.strokeStyle = '#5d7387'; ctx.lineWidth = 2;
+    poly(ctx, [[960, 140], [1070, 110], [1070, 250], [960, 220]]);
+    text(ctx, 'ST', 1015, 180, 16, C.text, 'center');
+    ctx.lineWidth = 4; ctx.strokeStyle = st.rpm > 2500 ? C.live : C.dead; ctx.fillStyle = C.bg;
+    ctx.beginPath(); ctx.arc(1180, 180, 32, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+    text(ctx, 'G2', 1180, 180, 16, C.text, 'center');
+    text(ctx, `ST  ${st.state}${st.tripped ? ' · TRIPPED' : ''}`, 1090, 236, 17, st.tripped ? C.closed : C.text);
+    text(ctx, `${st.rpm.toFixed(0)} rpm   ${st.mw.toFixed(0)} MW`, 1090, 260, 16, C.accent, 'left', 'normal');
+    path(ctx, [[1015, 250], [1015, 392]], S.stFlow > 1 ? C.steam : C.dead, 6);
+    // condenser
+    ctx.fillStyle = '#1b252f'; ctx.strokeStyle = S.vac > 15 ? C.warn : '#5d7387'; ctx.lineWidth = 3;
+    poly(ctx, [[790, 392], [1080, 392], [1080, 470], [790, 470]]);
+    text(ctx, `CONDENSER ${S.vac.toFixed(1)} kPa a`, 935, 431, 17, S.vac > 15 ? C.warn : C.text, 'center');
+    // CW system
+    const cwOn = sysRun('CW') > 0;
+    path(ctx, [[1080, 410], [1270, 410]], cwOn ? C.cw : C.dead, 4);
+    path(ctx, [[1080, 455], [1300, 455]], cwOn ? C.cw : C.dead, 4);
+    text(ctx, 'COOLING TOWER', 1305, 392, 13, C.dim, 'right');
+    pumpIcon(ctx, 1150, 506, 'CWA', t, rects); pumpIcon(ctx, 1235, 506, 'CWB', t, rects);
+    path(ctx, [[1150, 486], [1150, 455]], cwOn ? C.cw : C.dead, 3); path(ctx, [[1235, 486], [1235, 455]], cwOn ? C.cw : C.dead, 3);
+    path(ctx, [[1080, 400], [1150, 340]], S.pump.VAC.run ? '#bbb' : C.dead, 3);
+    pumpIcon(ctx, 1170, 322, 'VAC', t, rects);
+    // condensate & feed
+    path(ctx, [[935, 470], [935, 506], [610, 506]], sysRun('CEP') ? C.water : C.dead, 4);
+    pumpIcon(ctx, 880, 506, 'CEPA', t, rects); pumpIcon(ctx, 800, 506, 'CEPB', t, rects);
+    pumpIcon(ctx, 700, 506, 'BFPA', t, rects); pumpIcon(ctx, 620, 506, 'BFPB', t, rects);
+    path(ctx, [[600, 506], [560, 506], [560, 470]], wCol, 4);
+    text(ctx, `FEED ${S.feed.toFixed(0)} kg/s`, 440, 506, 15, C.water);
+    // legend
+    ctx.fillStyle = C.closed; ctx.fillRect(20, 470, 18, 18); text(ctx, 'RUNNING / OPEN', 46, 479, 14, C.dim);
+    ctx.strokeStyle = C.open; ctx.lineWidth = 3; ctx.strokeRect(20, 500, 18, 18); text(ctx, 'STOPPED', 46, 509, 14, C.dim);
+    ctx.fillStyle = C.warn; ctx.fillRect(20, 530, 18, 18); text(ctx, 'TRIPPED (tap to restart)', 46, 539, 14, C.dim);
+    this.rects = rects;
+  },
+  click(x, y) { const r = hitRect(this.rects, x, y); if (r) pumpCmd(r.id); }
+};
+
+/* ---------------- Electrical mimic (1331 x 563) ---------------- */
+PANELS.elec = {
+  rects: [],
+  draw(ctx, w, h) {
+    const rects = [], nC = (S.cct.C1 ? 1 : 0) + (S.cct.C2 ? 1 : 0), busLive = nC > 0 || S.cb.GT || S.cb.ST;
+    panelBg(ctx, w, h, 'ELECTRICAL  ·  400 kV SUBSTATION', 24);
+    text(ctx, `FREQ ${S.f.toFixed(2)} Hz   ·   NET EXPORT ${S.net.toFixed(0)} MW`, w - 20, 26, 22, C.text, 'right');
+    const busY = 230;
+    line(ctx, 180, busY, 1150, busY, busLive ? C.live : C.dead, 10);
+    text(ctx, '400 kV BUS', 180, busY - 22, 16, C.dim);
+    [['C1', 480], ['C2', 850]].forEach(([c, x]) => {
+      const on = S.cct[c];
+      line(ctx, x, 70, x, 104, C.live, 6);
+      line(ctx, x, 140, x, busY, busLive ? C.live : C.dead, 6);
+      breaker(ctx, x, 122, on);
+      rects.push({ x: x - 45, y: 85, w: 90, h: 75, id: c });
+      text(ctx, `CCT ${c[1]} TO GRID`, x, 58, 16, C.dim, 'center');
+      const flow = on && nC ? S.net / nC : 0;
+      text(ctx, `${flow.toFixed(0)} MW`, x + 34, 122, 20, flow > CCT_RATING ? C.closed : C.accent);
+      if (S.cctLock[c]) text(ctx, 'LOCKED OUT', x + 34, 150, 15, C.warn);
+    });
+    if (S.olT > 0) text(ctx, `OVERLOAD - trip in ${Math.max(0, 60 - S.olT).toFixed(0)} s`, 665, 176, 20, C.closed, 'center');
+    [['GT', 400, 'G1  GT', S.gt], ['ST', 930, 'G2  ST', S.st]].forEach(([id, x, lab, u]) => {
+      const genLive = u.rpm > 2500;
+      line(ctx, x, busY, x, 274, busLive ? C.live : C.dead, 6);
+      ctx.strokeStyle = busLive ? C.live : C.dead; ctx.lineWidth = 5;
+      [292, 318].forEach(cy => { ctx.beginPath(); ctx.arc(x, cy, 18, 0, 2 * Math.PI); ctx.stroke(); });
+      line(ctx, x, 336, x, 362, busLive ? C.live : C.dead, 6);
+      breaker(ctx, x, 380, S.cb[id]);
+      rects.push({ x: x - 45, y: 345, w: 90, h: 75, id });
+      line(ctx, x, 398, x, 430, genLive ? C.live : C.dead, 6);
+      ctx.lineWidth = 6; ctx.strokeStyle = genLive ? C.live : C.dead; ctx.fillStyle = C.bg;
+      ctx.beginPath(); ctx.arc(x, 470, 40, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+      text(ctx, '~', x, 467, 44, genLive ? C.live : C.dead, 'center');
+      text(ctx, lab, x + 58, 450, 24, C.text);
+      text(ctx, `${u.mw.toFixed(0)} MW · ${u.rpm.toFixed(0)} rpm`, x + 58, 482, 18, C.accent, 'left', 'normal');
+      const ready = !S.cb[id] && ((id === 'GT' && u.state === 'FSNL') || (id === 'ST' && u.state === 'AT SPEED'));
+      if (ready) text(ctx, 'READY TO SYNC - tap breaker', x + 58, 380, 16, C.gas);
+      text(ctx, 'GCB', x - 40, 380, 15, C.dim, 'right'); text(ctx, 'GSU', x - 30, 305, 15, C.dim, 'right');
+    });
+    line(ctx, 665, busY, 665, 300, busLive ? C.live : C.dead, 4);
+    ctx.fillStyle = '#16202a'; ctx.fillRect(590, 300, 150, 60); ctx.strokeStyle = '#5d7387'; ctx.lineWidth = 2; ctx.strokeRect(590, 300, 150, 60);
+    text(ctx, 'STATION AUX', 665, 318, 14, C.dim, 'center'); text(ctx, `${S.aux.toFixed(1)} MW`, 665, 342, 18, C.text, 'center');
+    ctx.fillStyle = C.closed; ctx.fillRect(1180, 470, 22, 22); text(ctx, 'CLOSED', 1210, 481, 16, C.dim);
+    ctx.strokeStyle = C.open; ctx.lineWidth = 4; ctx.strokeRect(1180, 505, 22, 22); text(ctx, 'OPEN', 1210, 516, 16, C.dim);
+    this.rects = rects;
+  },
+  click(x, y) { const r = hitRect(this.rects, x, y); if (r) breakerCmd(r.id); }
+};
+
+/* ---------------- Desk monitors (640 x 369) ---------------- */
+PANELS.gtMon = {
+  draw(ctx, w, h) {
+    const g = S.gt;
+    panelBg(ctx, w, h, 'GAS TURBINE  ·  G1');
+    const steps = ['OFF', 'CRANK', 'PURGE', 'IGNITE', 'ACCEL', 'FSNL', 'LOADED'];
+    const cur = g.state === 'UNLOAD' ? 'LOADED' : g.state === 'COAST' ? 'OFF' : g.state;
+    const cw = (w - 20 - 6 * 4) / 7;
+    steps.forEach((s, i) => {
+      const x = 10 + i * (cw + 4), on = s === cur;
+      ctx.fillStyle = on ? (g.tripped ? C.crit : C.on) : '#141d26'; ctx.fillRect(x, 40, cw, 28);
+      text(ctx, s, x + cw / 2, 54, 13, on ? '#fff' : C.dim, 'center');
+    });
+    dial(ctx, 82, 150, 58, g.rpm, 0, 3600, 'SPEED', g.rpm.toFixed(0) + ' rpm', 0, 3150);
+    dial(ctx, 230, 150, 58, g.mw, 0, 300, 'LOAD (SP mark)', g.mw.toFixed(0) + ' MW', 0, 300, g.sp);
+    dial(ctx, 378, 150, 58, g.exhT, 0, 700, 'EXHAUST', g.exhT.toFixed(0) + ' °C', 0, 620);
+    text(ctx, 'START PERMISSIVES', 462, 94, 13, C.dim);
+    checklist(ctx, gtPermissives(), 462, 118, 24, 12);
+    const st = [g.state === 'COAST' ? 'RUNNING DOWN' : g.state, g.tripped ? 'TRIP: ' + g.cause : null, g.fsm ? 'FSM ON' : 'FSM OFF', g.runback ? 'RUNBACK' : null].filter(Boolean).join('  ·  ');
+    text(ctx, st, 14, 280, 16, g.tripped ? C.closed : C.text);
+    text(ctx, `Fuel gas ${S.fgP.toFixed(1)} bar   ·   Setpoint ${g.sp} MW`, 14, 306, 15, S.fgP < 22 ? C.warn : C.dim, 'left', 'normal');
+    msgLine(ctx, w, h);
+  }
+};
+
+PANELS.hrsgMon = {
+  draw(ctx, w, h) {
+    panelBg(ctx, w, h, 'HRSG & CONDENSER');
+    dial(ctx, 82, 120, 58, S.drumP, 0, 160, 'DRUM PRESS', S.drumP.toFixed(0) + ' bar', 0, 140);
+    dial(ctx, 230, 120, 58, S.shT, 0, 600, 'HP STEAM', S.shT.toFixed(0) + ' °C', 0, 565);
+    dial(ctx, 378, 120, 58, S.vac, 0, 40, 'VACUUM', S.vac.toFixed(1) + ' kPa', 0, 15);
+    // drum level bar
+    const bx = 470, by0 = 46, by1 = 210, L = S.drumL;
+    ctx.fillStyle = '#1d2832'; ctx.fillRect(bx, by0, 26, by1 - by0);
+    ctx.fillStyle = L < 30 || L > 70 ? C.warn : '#1e88e5';
+    ctx.fillRect(bx, by1 - L / 100 * (by1 - by0), 26, L / 100 * (by1 - by0));
+    [[HR.L_LO, C.crit], [30, C.warn], [70, C.warn], [HR.L_HI, C.crit]].forEach(([v, c]) => line(ctx, bx - 4, by1 - v / 100 * (by1 - by0), bx + 30, by1 - v / 100 * (by1 - by0), c, 2));
+    text(ctx, 'LEVEL', bx + 13, 226, 12, C.dim, 'center'); text(ctx, L.toFixed(0) + ' %', bx + 13, 244, 15, C.text, 'center');
+    const rows = [['Steam', S.gen.toFixed(0) + ' kg/s'], ['Superheat', S.superheat.toFixed(0) + ' °C'], ['Bypass', (S.bp * 100).toFixed(0) + ' %'],
+                  ['ST valves', (S.stValve * 100).toFixed(0) + ' %'], ['Feed', S.feed.toFixed(0) + ' kg/s'], ['P SP', S.pSP + ' bar']];
+    rows.forEach(([k, v], i) => { text(ctx, k, 512, 58 + i * 28, 13, C.dim, 'left', 'normal'); text(ctx, v, w - 12, 58 + i * 28, 14, C.text, 'right'); });
+    const chips = Object.keys(PUMPS), cw = (w - 20 - 6 * 4) / 7;
+    chips.forEach((k, i) => {
+      const p = S.pump[k], x = 10 + i * (cw + 4);
+      ctx.fillStyle = p.run ? C.closed : p.trip ? C.warn : '#141d26'; ctx.fillRect(x, 262, cw, 34);
+      text(ctx, PUMPS[k].label, x + cw / 2, 279, 13, p.run || p.trip ? '#fff' : C.dim, 'center');
+    });
+    if (S.alarms.BYP_BLK.active) text(ctx, 'BYPASS BLOCKED', 14, 318, 15, C.closed);
+    msgLine(ctx, w, h);
+  }
+};
+
+PANELS.stationMon = {
+  draw(ctx, w, h) {
+    panelBg(ctx, w, h, 'STATION OUTPUT  ·  last 120 s');
+    const cells = [['NET', S.net, '#fff'], ['GT', S.gt.mw, C.gas], ['ST', S.st.mw, C.accent], ['AUX', S.aux, C.dim], ['TARGET', S.tgt, '#7bd88f']];
+    cells.forEach(([k, v, col], i) => {
+      const x = 14 + i * 124;
+      text(ctx, k, x, 46, 12, C.dim);
+      text(ctx, v == null ? '---' : v.toFixed(0) + ' MW', x, 68, i ? 18 : 24, col);
+    });
+    const x0 = 52, x1 = w - 12, y0 = 92, y1 = 262;
+    axes(ctx, x0, y0, x1, y1, 450, [0, 150, 300, 450]);
+    hline(ctx, x0, x1, y1 - CCT_RATING / 450 * (y1 - y0), '#5d4037', '1 CCT LIMIT');
+    trace(ctx, S.hist.map(e => e.tgt), x0, y0, x1, y1, 450, 240, '#7bd88f', [8, 6]);
+    trace(ctx, S.hist.map(e => e.gt), x0, y0, x1, y1, 450, 240, C.gas);
+    trace(ctx, S.hist.map(e => e.st), x0, y0, x1, y1, 450, 240, C.accent);
+    trace(ctx, S.hist.map(e => e.net), x0, y0, x1, y1, 450, 240, '#ffffff');
+    axes(ctx, x0, 276, x1, 336, 50.6, [49.4, 50, 50.6], 49.4);
+    trace(ctx, S.hist.map(e => e.f), x0, 276, x1, 336, 50.6, 240, C.cw, null, 49.4);
+    text(ctx, `${S.f.toFixed(2)} Hz`, x0 + 8, 288, 14, S.f < 49.8 || S.f > 50.2 ? C.warn : C.text);
+    msgLine(ctx, w, h);
+  }
+};
+
+PANELS.stMon = {
+  draw(ctx, w, h) {
+    const g = S.st;
+    panelBg(ctx, w, h, 'STEAM TURBINE  ·  G2');
+    dial(ctx, 82, 120, 58, g.rpm, 0, 3600, 'SPEED', g.rpm.toFixed(0) + ' rpm', 0, 3150);
+    dial(ctx, 230, 120, 58, g.mw, 0, 160, 'LOAD', g.mw.toFixed(0) + ' MW', 0, 160);
+    dial(ctx, 378, 120, 58, S.stValve * 100, 0, 100, 'VALVES (tgt)', (S.stValve * 100).toFixed(0) + ' %', 0, 100, S.stVT);
+    text(ctx, 'RUN-UP PERMISSIVES', 462, 52, 13, C.dim);
+    checklist(ctx, stPermissives(), 462, 76, 24, 12);
+    const st = [g.state, g.tripped ? 'TRIP: ' + g.cause : null].filter(Boolean).join('  ·  ');
+    text(ctx, st, 14, 248, 16, g.tripped ? C.closed : C.text);
+    text(ctx, `Ecc ${g.eccValid ? g.ecc.toFixed(0) + ' µm' : '---'}   ·   Max brg vib ${Math.max(...S.vib).toFixed(0)} µm pk-pk   ·   Steam ${S.stFlow.toFixed(0)} kg/s`, 14, 274, 14, C.dim, 'left', 'normal');
+    msgLine(ctx, w, h);
+  }
+};
+
+PANELS.annun = {
+  rects: [],
+  draw(ctx, w, h, t) {
+    panelBg(ctx, w, h, 'ANNUNCIATOR');
+    const fast = Math.floor(t / 250) % 2, slow = Math.floor(t / 700) % 2;
+    const cols = 5, pad = 8, top = 40, tw = (w - 2 * pad - (cols - 1) * 6) / cols, th = (h - top - 62 - 3 * 6) / 4;
+    const rects = [];
+    ALARM_DEFS.forEach(([id], i) => {
+      const a = S.alarms[id];
+      const x = pad + (i % cols) * (tw + 6), y = top + Math.floor(i / cols) * (th + 6);
+      const lit = a.active && !a.acked ? fast : a.active ? 1 : !a.acked ? slow : 0;
+      ctx.fillStyle = lit ? (a.sev === 'crit' ? C.crit : C.warn) : '#1a232c';
+      ctx.fillRect(x, y, tw, th);
+      ctx.strokeStyle = '#2b3946'; ctx.lineWidth = 2; ctx.strokeRect(x, y, tw, th);
+      const f = `bold 14px ${FONT}`, ls = wrap(ctx, a.label, tw - 10, f);
+      ls.forEach((l, k) => text(ctx, l, x + tw / 2, y + th / 2 + (k - (ls.length - 1) / 2) * 16, 14, lit ? '#fff' : '#55626e', 'center'));
+      rects.push({ x, y, w: tw, h: th, id });
+    });
+    const unacked = ALARM_DEFS.filter(([id]) => !S.alarms[id].acked).length;
+    const b = { x: pad, y: h - 54, w: w - 2 * pad, h: 46, id: 'ALL' };
+    ctx.fillStyle = unacked ? '#34495e' : '#1d2833'; ctx.fillRect(b.x, b.y, b.w, b.h);
+    text(ctx, unacked ? `ACK ALL  (${unacked})` : 'ALL ACKNOWLEDGED', w / 2, b.y + b.h / 2, 20, unacked ? '#fff' : C.dim, 'center');
+    rects.push(b);
+    this.rects = rects;
+  },
+  click(x, y) {
+    const r = hitRect(this.rects, x, y);
+    if (!r) return;
+    if (r.id === 'ALL') ackAll(); else S.alarms[r.id].acked = true;
+  }
+};
+
+/* ---------------- Desk control panels (614 x 225) ---------------- */
+function grid5(w) {
+  const pad = 8, gap = 6, bw = (w - 2 * pad - 4 * gap) / 5;
+  return (i, y, hh, span) => ({ x: pad + i * (bw + gap), y, w: bw * (span || 1) + gap * ((span || 1) - 1), h: hh });
+}
+function statusBox(ctx, r, l1, l2, col) {
+  ctx.fillStyle = '#05080b'; ctx.fillRect(r.x, r.y, r.w, r.h);
+  text(ctx, l1, r.x + 10, r.y + 14, 15, col || C.text);
+  if (l2) text(ctx, l2, r.x + 10, r.y + 34, 14, C.accent, 'left', 'normal');
+}
+function valueBox(ctx, r, label, value) {
+  ctx.fillStyle = '#05080b'; ctx.fillRect(r.x, r.y, r.w, r.h);
+  text(ctx, label, r.x + r.w / 2, r.y + 13, 12, C.dim, 'center');
+  text(ctx, value, r.x + r.w / 2, r.y + 36, 22, C.accent, 'center');
+}
+
+PANELS.gtCtl = {
+  rects: [],
+  draw(ctx, w, h) {
+    const g = S.gt, s = grid5(w), r = [];
+    panelBg(ctx, w, h);
+    [['START', 'START', g.state !== 'OFF' && !g.tripped, g.state === 'OFF' && !g.tripped, null],
+     ['STOP', 'STOP', g.state === 'UNLOAD' || g.state === 'COAST', g.state !== 'OFF' && g.state !== 'COAST', null],
+     ['TRIP', 'TRIP', g.tripped, true, '#922b21'],
+     ['FSM', 'FSM\n' + (g.fsm ? 'ON' : 'OFF'), g.fsm, true, null],
+     ['RESET', 'RESET', false, g.tripped, g.tripped ? '#7b241c' : null]
+    ].forEach(([id, lab, on, en, col], i) => { const b = Object.assign(s(i, 8, 56), { id }); button(ctx, b, lab, { on, enabled: en, col, onCol: id === 'TRIP' ? C.closed : C.on }); r.push(b); });
+    [['SP-20', '−20'], ['SP-5', '−5'], null, ['SP+5', '+5'], ['SP+20', '+20']].forEach((d, i) => {
+      const b = s(i, 70, 52);
+      if (!d) return valueBox(ctx, b, 'GT SETPOINT MW', String(g.sp));
+      b.id = d[0]; button(ctx, b, d[1], { size: 20 }); r.push(b);
+    });
+    statusBox(ctx, s(0, 128, 48, 5), `GT  ${g.state}${g.tripped ? '  ·  TRIPPED: ' + g.cause : ''}`, `${g.rpm.toFixed(0)} rpm   ${g.mw.toFixed(0)} MW   exh ${g.exhT.toFixed(0)} °C   fuel ${S.fgP.toFixed(1)} bar`, g.tripped ? C.closed : C.text);
+    msgLine(ctx, w, h + 2);
+    this.rects = r;
+  },
+  click(x, y) { const r = hitRect(this.rects, x, y); if (r && r.id) gtCmd(r.id); }
+};
+
+PANELS.bopCtl = {
+  rects: [],
+  draw(ctx, w, h, t) {
+    const s = grid5(w), r = [], flash = Math.floor(t / 300) % 2;
+    panelBg(ctx, w, h);
+    const pb = (i, y, id) => {
+      const p = S.pump[id], b = Object.assign(s(i, y, i === 4 && y === 70 ? 52 : 56), { id });
+      button(ctx, b, PUMPS[id].label + '\n' + (p.run ? 'RUN' : p.trip ? 'TRIP' : 'STOP'), { on: p.run, onCol: '#a93226', col: p.trip ? (flash ? C.warn : '#5d4a1f') : null, size: 15 });
+      r.push(b);
+    };
+    ['CWA', 'CWB', 'CEPA', 'CEPB', 'VAC'].forEach((id, i) => pb(i, 8, id));
+    pb(0, 70, 'BFPA'); pb(1, 70, 'BFPB');
+    const a = Object.assign(s(2, 70, 52), { id: 'AUTO' }); button(ctx, a, 'AUTO STBY\n' + (S.autoStby ? 'ON' : 'OFF'), { on: S.autoStby, size: 14 }); r.push(a);
+    const m = Object.assign(s(3, 70, 52), { id: 'P-5' }); button(ctx, m, 'P SP −5', { size: 15 }); r.push(m);
+    const p = Object.assign(s(4, 70, 52), { id: 'P+5' }); button(ctx, p, 'P SP +5', { size: 15 }); r.push(p);
+    statusBox(ctx, s(0, 128, 48, 5), `Bypass P SP ${S.pSP} bar  ·  bypass ${(S.bp * 100).toFixed(0)} %${S.alarms.BYP_BLK.active ? '  ·  BLOCKED' : ''}`,
+      `Drum ${S.drumP.toFixed(0)} bar  ${S.drumL.toFixed(0)} %   vacuum ${S.vac.toFixed(1)} kPa a`, S.alarms.BYP_BLK.active ? C.closed : C.text);
+    msgLine(ctx, w, h + 2);
+    this.rects = r;
+  },
+  click(x, y) {
+    const r = hitRect(this.rects, x, y);
+    if (!r) return;
+    if (r.id === 'AUTO') { S.autoStby = !S.autoStby; say('Standby auto-start ' + (S.autoStby ? 'ON' : 'OFF')); }
+    else if (r.id === 'P-5' || r.id === 'P+5') { S.pSP = clamp(S.pSP + (r.id === 'P+5' ? 5 : -5), 20, 130); say(`Bypass pressure setpoint ${S.pSP} bar`); }
+    else pumpCmd(r.id);
+  }
+};
+
+PANELS.stCtl = {
+  rects: [],
+  draw(ctx, w, h) {
+    const g = S.st, s = grid5(w), r = [];
+    panelBg(ctx, w, h);
+    const ok = stPermissives().every(p => p[1]);
+    [['BARRING', 'BARRING', g.state === 'BARRING', g.state === 'STOPPED' || g.state === 'BARRING'],
+     ['RUN UP', 'RUN UP', g.state === 'RUNNING UP', ok],
+     ['RUN DOWN', 'RUN DOWN', g.state === 'UNLOADING' || g.state === 'RUNNING DOWN', ['ON LOAD', 'AT SPEED', 'OS TEST'].includes(g.state)],
+     ['OS TEST', 'OVERSPEED\nTEST', g.state === 'OS TEST', g.state === 'AT SPEED' && !g.tripped],
+     ['TRIP', 'TRIP', g.tripped, true]
+    ].forEach(([id, lab, on, en], i) => { const b = Object.assign(s(i, 8, 56), { id }); button(ctx, b, lab, { on, enabled: en, col: id === 'TRIP' ? '#922b21' : null, onCol: id === 'TRIP' ? C.closed : C.on, size: 15 }); r.push(b); });
+    [['V-10', '−10'], ['V-5', '−5'], null, ['V+5', '+5'], ['V+10', '+10']].forEach((d, i) => {
+      const b = s(i, 70, 52);
+      if (!d) return valueBox(ctx, b, 'VALVE TARGET %', String(S.stVT));
+      b.id = d[0]; button(ctx, b, d[1], { size: 20 }); r.push(b);
+    });
+    const f = Object.assign(s(0, 128, 48), { id: 'FAULT' }); button(ctx, f, 'BRG FAULT\n' + (g.fault ? 'ON' : 'OFF'), { on: g.fault, onCol: C.warn, size: 13 }); r.push(f);
+    const rs = Object.assign(s(1, 128, 48), { id: 'RESET' }); button(ctx, rs, 'RESET', { col: g.tripped ? '#7b241c' : null }); r.push(rs);
+    statusBox(ctx, s(2, 128, 48, 3), `ST  ${g.state}${g.tripped ? ' · TRIP' : ''}`, `${g.rpm.toFixed(0)} rpm  ${g.mw.toFixed(0)} MW${g.eccValid ? `  ecc ${g.ecc.toFixed(0)} µm` : ''}`, g.tripped ? C.closed : C.text);
+    msgLine(ctx, w, h + 2);
+    this.rects = r;
+  },
+  click(x, y) { const r = hitRect(this.rects, x, y); if (r && r.id) stCmd(r.id); }
+};
+
+PANELS.elecCtl = {
+  rects: [],
+  draw(ctx, w, h) {
+    const s = grid5(w), r = [];
+    panelBg(ctx, w, h);
+    [['C1', 'CCT 1', S.cct.C1], ['C2', 'CCT 2', S.cct.C2], ['GT', 'GT CB', S.cb.GT], ['ST', 'ST CB', S.cb.ST]].forEach(([id, lab, on], i) => {
+      const b = Object.assign(s(i, 8, 56), { id }); button(ctx, b, lab + '\n' + (on ? 'CLOSED' : 'OPEN'), { on, onCol: '#a93226', size: 15 }); r.push(b);
+    });
+    const ack = Object.assign(s(4, 8, 56), { id: 'ACK' }); button(ctx, ack, 'ACK ALL', { size: 15 }); r.push(ack);
+    [1, 2, 4].forEach((m, i) => { const b = Object.assign(s(i, 70, 52), { id: 'X' + m }); button(ctx, b, `SIM x${m}`, { on: UI.mul === m, size: 15 }); r.push(b); });
+    const man = Object.assign(s(3, 70, 52), { id: 'MAN' }); button(ctx, man, 'MANUAL', { col: '#1d3557', size: 15 }); r.push(man);
+    const snd = Object.assign(s(4, 70, 52), { id: 'SND' }); button(ctx, snd, SFX.label().replace(' ', '\n'), { size: 14 }); r.push(snd);
+    statusBox(ctx, s(0, 128, 48, 5), `Export ${S.net.toFixed(0)} MW${S.tgt != null ? '  ·  target ' + S.tgt : ''}  ·  ${S.f.toFixed(2)} Hz`,
+      S.olT > 0 ? `CIRCUIT OVERLOAD - trip in ${Math.max(0, 60 - S.olT).toFixed(0)} s` : `Circuits ${(S.cct.C1 ? 1 : 0) + (S.cct.C2 ? 1 : 0)} of 2 · limit ${CCT_RATING} MW each`, S.olT > 0 ? C.closed : C.text);
+    msgLine(ctx, w, h + 2);
+    this.rects = r;
+  },
+  click(x, y) {
+    const r = hitRect(this.rects, x, y);
+    if (!r) return;
+    if (r.id === 'ACK') ackAll();
+    else if (r.id === 'MAN') openManual();
+    else if (r.id === 'SND') SFX.cycle();
+    else if (r.id[0] === 'X') UI.mul = +r.id.slice(1);
+    else breakerCmd(r.id);
+  }
+};
+
+/* ---------------- Scenario brief (centre desk, 461 x 225) ---------------- */
+PANELS.brief = {
+  rects: [],
+  draw(ctx, w, h) {
+    panelBg(ctx, w, h);
+    const c = S.scn, sc = c ? SCENARIOS[c.i] : null;
+    text(ctx, sc ? sc.name.toUpperCase() : 'NO SCENARIO', 12, 20, 16, C.text);
+    text(ctx, c ? fmtTime(c.complete ? c.endT : c.t) : '', w - 12, 20, 16, C.accent, 'right');
+    let y = 46;
+    if (sc) sc.obj.forEach((o, k) => {
+      const done = c.done[k];
+      text(ctx, done ? '✓' : '○', 12, y, 14, done ? C.open : C.dim);
+      const ls = wrap(ctx, o.text, w - 44, `normal 13px ${FONT}`);
+      text(ctx, ls[0] + (ls.length > 1 ? '…' : ''), 32, y, 13, done ? C.dim : C.text, 'left', 'normal');
+      y += 22;
+    });
+    else para(ctx, 'Choose a scenario at the instructor station (behind you, left), or tap the Instructor button.', 12, y - 8, w - 24, 14, C.dim, 18);
+    if (c && c.failed) text(ctx, '✗ ' + c.failed, 12, h - 46, 13, C.closed);
+    if (c && c.complete) text(ctx, 'COMPLETE', 12, h - 46, 14, C.open);
+    const b = { x: w - 150, y: h - 40, w: 140, h: 32, id: 'MAN' };
+    button(ctx, b, 'OPEN MANUAL', { col: '#1d3557', size: 14 });
+    this.rects = [b];
+  },
+  click(x, y) { if (hitRect(this.rects, x, y)) openManual(); }
+};
+
+PANELS.bookCover = {
+  draw(ctx, w, h) {
+    ctx.fillStyle = '#1d3557'; ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#c9a227'; ctx.lineWidth = 4; ctx.strokeRect(8, 8, w - 16, h - 16);
+    text(ctx, 'KESTREL BAY', w / 2, h * 0.32, 16, '#c9a227', 'center');
+    text(ctx, 'STATION', w / 2, h * 0.52, 18, '#fff', 'center');
+    text(ctx, 'MANUAL', w / 2, h * 0.68, 18, '#fff', 'center');
+  },
+  click() { openManual(); }
+};
+
+/* ---------------- Instructor station (717 x 410) ---------------- */
+PANELS.instr = {
+  rects: [],
+  draw(ctx, w, h) {
+    panelBg(ctx, w, h, 'INSTRUCTOR STATION  ·  SCENARIOS', 18);
+    const r = [], c = S.scn;
+    SCENARIOS.forEach((sc, i) => {
+      const b = { x: 10, y: 40 + i * 35, w: 220, h: 30, i };
+      button(ctx, b, `${i + 1}. ${sc.name}`, { on: c && c.i === i, size: 14 }); r.push(b);
+    });
+    [1, 2, 4].forEach((m, i) => { const b = { x: w - 182 + i * 58, y: 8, w: 52, h: 26, m }; button(ctx, b, 'x' + m, { on: UI.mul === m, size: 13 }); r.push(b); });
+    const x = 246, mw = w - x - 12;
+    if (!c) {
+      para(ctx, 'Pick a scenario on the left. The plant resets to the scenario starting condition. Objectives tick off as you achieve them; the manual on the desk has procedures and alarm responses.', x, 50, mw, 15, C.text, 20);
+    } else {
+      const sc = SCENARIOS[c.i];
+      text(ctx, sc.name, x, 54, 20, C.text);
+      text(ctx, fmtTime(c.complete ? c.endT : c.t), w - 12, 54, 20, C.accent, 'right');
+      let y = para(ctx, sc.brief, x, 72, mw, 14, C.dim, 18) + 10;
+      text(ctx, 'OBJECTIVES', x, y, 12, C.dim); y += 18;
+      sc.obj.forEach((o, k) => {
+        const done = c.done[k];
+        text(ctx, done ? '✓' : '○', x, y + 8, 15, done ? C.open : C.dim);
+        y = para(ctx, o.text, x + 22, y, mw - 22, 14, done ? C.dim : C.text, 18) + 4;
+      });
+      if (c.failed) { y += 6; text(ctx, '✗ FAILED: ' + c.failed, x, y + 8, 14, C.closed); y += 22; }
+      if (c.complete) text(ctx, `COMPLETE in ${fmtTime(c.endT)}`, x, y + 12, 16, C.open);
+      const rb = { x: w - 130, y: h - 42, w: 118, h: 32, restart: 1 };
+      button(ctx, rb, 'RESTART', { size: 14 }); r.push(rb);
+    }
+    const mb = { x: w - 264, y: h - 42, w: 126, h: 32, man: 1 };
+    button(ctx, mb, 'MANUAL', { col: '#1d3557', size: 14 }); r.push(mb);
+    this.rects = r;
+  },
+  click(x, y) {
+    const r = hitRect(this.rects, x, y);
+    if (!r) return;
+    if (r.i != null) loadScenario(r.i);
+    else if (r.m) UI.mul = r.m;
+    else if (r.restart) loadScenario(S.scn.i);
+    else if (r.man) openManual();
+  }
+};
+
+/* ---------------- PCMS rack (400 x 520) ---------------- */
+PANELS.pcms = {
+  rects: [],
+  draw(ctx, w, h) {
+    const G = S.st;
+    panelBg(ctx, w, h, 'PCMS  ·  ST PROTECTION & CM', 17);
+    const chans = BRG.map((b, i) => ({ label: b.id, v: S.vib[i], max: VIB.MAX, alert: VIB.ALERT, trip: VIB.TRIP, unit: 'µm pp', la: S.latch[i].a, lt: S.latch[i].t }))
+      .concat([
+        { label: 'SPEED', v: G.rpm, max: 3600, trip: STC.OS_TRIP, unit: 'rpm', lt: G.tripped && G.cause === 'OVERSPEED' },
+        { label: 'ECC', v: G.eccValid ? G.ecc : null, max: 100, alert: STC.ECC_PERMIT, unit: 'µm', la: G.eccValid && G.ecc > STC.ECC_PERMIT }
+      ]);
+    const top = 42, cw = (w - 20 - 5 * 6) / 6;
+    chans.forEach((c, i) => {
+      const x = 10 + i * (cw + 6), cx = x + cw / 2;
+      ctx.fillStyle = '#111a22'; ctx.fillRect(x, top, cw, 380);
+      [[C.open, !c.lt], [C.warn, c.la], [C.closed, c.lt]].forEach(([col, lit], k) => {
+        ctx.fillStyle = lit ? col : '#26313b';
+        ctx.beginPath(); ctx.arc(cx + (k - 1) * 16, top + 16, 6, 0, 2 * Math.PI); ctx.fill();
+      });
+      text(ctx, c.label, cx, top + 40, 14, C.text, 'center');
+      const by0 = top + 58, by1 = top + 330, bx = cx - 10;
+      ctx.fillStyle = '#1d2832'; ctx.fillRect(bx, by0, 20, by1 - by0);
+      if (c.v != null) {
+        const f = clamp(c.v / c.max, 0, 1);
+        ctx.fillStyle = c.trip && c.v > c.trip ? C.crit : c.alert && c.v > c.alert ? C.warn : C.accent;
+        ctx.fillRect(bx, by1 - f * (by1 - by0), 20, f * (by1 - by0));
+      }
+      if (c.alert) line(ctx, x + 4, by1 - c.alert / c.max * (by1 - by0), x + cw - 4, by1 - c.alert / c.max * (by1 - by0), C.warn, 2);
+      if (c.trip) line(ctx, x + 4, by1 - c.trip / c.max * (by1 - by0), x + cw - 4, by1 - c.trip / c.max * (by1 - by0), C.crit, 2);
+      text(ctx, c.v == null ? '---' : c.v.toFixed(0), cx, top + 350, 15, C.text, 'center');
+      text(ctx, c.unit, cx, top + 368, 12, C.dim, 'center', 'normal');
+    });
+    const b = { x: 10, y: h - 80, w: w - 20, h: 60 };
+    button(ctx, b, 'RESET  (latches & trip)', { col: G.tripped ? '#7b241c' : null, size: 18 });
+    this.rects = [b];
+  },
+  click(x, y) { if (hitRect(this.rects, x, y)) stCmd('RESET'); }
+};
+
+/* ---------------- CM workstation (563 x 317 each) ---------------- */
+PANELS.cmTrain = {
+  draw(ctx, w, h) {
+    const G = S.st, sy = 178;
+    panelBg(ctx, w, h, 'CM WORKSTATION  ·  ST MACHINE TRAIN', 17);
+    line(ctx, 30, sy, 540, sy, G.rpm > 5 ? C.accent : '#6b7884', 6);
+    ctx.fillStyle = '#2b3a48'; ctx.strokeStyle = '#5d7387'; ctx.lineWidth = 2;
+    poly(ctx, [[75, sy - 24], [170, sy - 42], [170, sy + 42], [75, sy + 24]]);
+    poly(ctx, [[210, sy - 58], [270, sy - 30], [330, sy - 58], [330, sy + 58], [270, sy + 30], [210, sy + 58]]);
+    poly(ctx, [[372, sy - 46], [498, sy - 46], [498, sy + 46], [372, sy + 46]]);
+    text(ctx, 'HP', 122, sy, 16, C.text, 'center'); text(ctx, 'LP', 270, sy, 16, C.text, 'center'); text(ctx, 'GEN', 435, sy, 16, C.text, 'center');
+    [55, 190, 350, 515].forEach((x, i) => {
+      const v = S.vib[i];
+      ctx.fillStyle = '#c9d3dc'; ctx.fillRect(x - 8, sy - 11, 16, 22);
+      ctx.setLineDash([4, 4]); line(ctx, x, 106, x, sy - 14, '#4a5a68', 1.5); ctx.setLineDash([]);
+      ctx.fillStyle = '#0f171f'; ctx.fillRect(x - 44, 42, 88, 64);
+      ctx.strokeStyle = vibCol(v); ctx.lineWidth = 3; ctx.strokeRect(x - 44, 42, 88, 64);
+      text(ctx, BRG[i].id, x, 56, 14, C.dim, 'center');
+      text(ctx, v.toFixed(0) + ' µm', x, 77, 19, C.text, 'center');
+      text(ctx, '∠ ' + S.phase[i].toFixed(0) + '°', x, 96, 13, C.dim, 'center', 'normal');
+    });
+    const cells = [['SPEED', G.rpm.toFixed(0) + ' rpm'], ['STATE', G.tripped ? 'TRIPPED' : G.state],
+                   ['ECC', G.eccValid ? G.ecc.toFixed(0) + ' µm' : '---'], ['LOAD', G.mw.toFixed(0) + ' MW']];
+    const cw = (w - 20 - 3 * 8) / 4;
+    cells.forEach(([k, v], i) => {
+      const x = 10 + i * (cw + 8);
+      ctx.fillStyle = '#111a22'; ctx.fillRect(x, 252, cw, 54);
+      text(ctx, k, x + 10, 266, 12, C.dim);
+      text(ctx, v, x + 10, 290, k === 'STATE' ? 13 : 18, k === 'STATE' && G.tripped ? C.closed : C.text);
+    });
+  }
+};
+function drawTrends(ctx, w, h) {
+  const x0 = 50, x1 = w - 14, y0 = 54, y1 = h - 40, Y = v => y1 - v / VIB.MAX * (y1 - y0);
+  axes(ctx, x0, y0, x1, y1, VIB.MAX, [0, 100, 200, 300]);
+  hline(ctx, x0, x1, Y(VIB.ALERT), C.warn, 'ALERT'); hline(ctx, x0, x1, Y(VIB.TRIP), C.crit, 'TRIP');
+  BRG.forEach((b, i) => trace(ctx, S.hist.map(e => e.b[i]), x0, y0, x1, y1, VIB.MAX, 240, BCOL[i]));
+  BRG.forEach((b, i) => {
+    const x = x0 + i * 88;
+    ctx.fillStyle = BCOL[i]; ctx.fillRect(x, h - 26, 12, 12);
+    text(ctx, `${b.id} ${S.vib[i].toFixed(0)}`, x + 18, h - 20, 14, C.text, 'left', 'normal');
+  });
+  text(ctx, 'µm pk-pk · 120 s', x1, h - 20, 13, C.dim, 'right', 'normal');
+}
+function drawBode(ctx, w, h) {
+  const i = S.cm.brg, G = S.st, x0 = 50, x1 = w - 14, RMAX = 3600, X = rpm => x0 + rpm / RMAX * (x1 - x0);
+  const p0 = 54, p1 = 132, a0 = 144, a1 = h - 50;
+  axes(ctx, x0, p0, x1, p1, 360, [0, 180, 360]); axes(ctx, x0, a0, x1, a1, VIB.MAX, [0, 100, 200, 300]);
+  hline(ctx, x0, x1, a1 - VIB.ALERT / VIB.MAX * (a1 - a0), C.warn, ''); hline(ctx, x0, x1, a1 - VIB.TRIP / VIB.MAX * (a1 - a0), C.crit, '');
+  text(ctx, 'PHASE °', x0 + 6, p0 + 10, 12, C.dim); text(ctx, 'AMP µm pk-pk', x0 + 6, a0 + 10, 12, C.dim);
+  [0, 1000, 2000, 3000].forEach(r => text(ctx, String(r), X(r), a1 + 12, 12, C.dim, 'center', 'normal'));
+  let n = 0;
+  [['up', C.accent], ['down', '#ffb74d']].forEach(([k, col]) => {
+    ctx.fillStyle = col;
+    S.bode[k].forEach(p => {
+      if (!p) return; n++;
+      const x = X(p.rpm);
+      ctx.fillRect(x - 2, a1 - clamp(p.a[i], 0, VIB.MAX) / VIB.MAX * (a1 - a0) - 2, 4, 4);
+      ctx.fillRect(x - 2, p1 - p.p[i] / 360 * (p1 - p0) - 2, 4, 4);
+    });
+  });
+  if (!n) text(ctx, 'Run the ST down and back up to capture a Bode plot', (x0 + x1) / 2, (a0 + a1) / 2, 15, C.dim, 'center', 'normal');
+  ctx.fillStyle = '#fff'; ctx.beginPath();
+  ctx.arc(X(Math.min(G.rpm, RMAX)), a1 - clamp(S.vib[i], 0, VIB.MAX) / VIB.MAX * (a1 - a0), 5, 0, 2 * Math.PI); ctx.fill();
+  ctx.fillStyle = C.accent; ctx.fillRect(x0, h - 22, 12, 12); text(ctx, 'run-up', x0 + 18, h - 16, 13, C.text, 'left', 'normal');
+  ctx.fillStyle = '#ffb74d'; ctx.fillRect(x0 + 90, h - 22, 12, 12); text(ctx, 'run-down', x0 + 108, h - 16, 13, C.text, 'left', 'normal');
+  text(ctx, `${BRG[i].id} ${BRG[i].name} · 1X vs rpm`, x1, h - 16, 13, C.dim, 'right', 'normal');
+}
+function drawPolar(ctx, w, h) {
+  const i = S.cm.brg, G = S.st, cx = 200, cy = (54 + h) / 2, R = (h - 54 - 20) / 2;
+  const P = (amp, ph) => { const th = (ph - 90) * Math.PI / 180, rr = clamp(amp, 0, VIB.MAX) / VIB.MAX * R; return [cx + rr * Math.cos(th), cy + rr * Math.sin(th)]; };
+  ctx.fillStyle = '#070c11'; ctx.beginPath(); ctx.arc(cx, cy, R, 0, 2 * Math.PI); ctx.fill();
+  [100, 200, 300].forEach(v => {
+    ctx.strokeStyle = '#1f2c38'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(cx, cy, v / VIB.MAX * R, 0, 2 * Math.PI); ctx.stroke();
+    text(ctx, String(v), cx + 4, cy - v / VIB.MAX * R + 9, 11, C.dim, 'left', 'normal');
+  });
+  for (let a = 0; a < 360; a += 30) { const [x, y] = P(VIB.MAX, a); line(ctx, cx, cy, x, y, '#1a2631', 1); }
+  [[0, 'center', -10], [90, 'left', 0], [180, 'center', 10], [270, 'right', 0]].forEach(([a, al, dy]) => {
+    const [x, y] = P(VIB.MAX * 1.08, a); text(ctx, a + '°', x, y + dy, 12, C.dim, al, 'normal');
+  });
+  [['up', C.accent], ['down', '#ffb74d']].forEach(([k, col]) => {
+    const pts = S.bode[k].filter(Boolean);
+    if (pts.length < 2) return;
+    path(ctx, pts.map(p => P(p.a[i], p.p[i])), col, 2.5);
+  });
+  const [nx, ny] = P(S.vib[i], S.phase[i]);
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(nx, ny, 5, 0, 2 * Math.PI); ctx.fill();
+  const lx = 370;
+  text(ctx, `${BRG[i].id}  ${BRG[i].name}`, lx, 80, 16, C.text);
+  text(ctx, '1X polar', lx, 102, 13, C.dim, 'left', 'normal');
+  ctx.fillStyle = C.accent; ctx.fillRect(lx, 128, 12, 12); text(ctx, 'run-up', lx + 18, 134, 13, C.text, 'left', 'normal');
+  ctx.fillStyle = '#ffb74d'; ctx.fillRect(lx, 150, 12, 12); text(ctx, 'run-down', lx + 18, 156, 13, C.text, 'left', 'normal');
+  text(ctx, 'NOW', lx, 196, 12, C.dim);
+  text(ctx, `${S.vib[i].toFixed(0)} µm ∠ ${S.phase[i].toFixed(0)}°`, lx, 218, 16, C.text);
+  text(ctx, `${G.rpm.toFixed(0)} rpm`, lx, 240, 15, C.accent);
+}
+PANELS.cmPlot = {
+  rects: [],
+  draw(ctx, w, h) {
+    panelBg(ctx, w, h);
+    const r = [];
+    ['TRENDS', 'BODE', 'POLAR'].forEach((t, i) => { const b = { x: 10 + i * 96, y: 8, w: 90, h: 34, tab: t }; button(ctx, b, t, { on: S.cm.tab === t, size: 15 }); r.push(b); });
+    if (S.cm.tab !== 'TRENDS') BRG.forEach((bb, i) => { const b = { x: w - 10 - (4 - i) * 50, y: 8, w: 44, h: 34, brg: i }; button(ctx, b, bb.id, { on: S.cm.brg === i, size: 15 }); r.push(b); });
+    this.rects = r;
+    ({ TRENDS: drawTrends, BODE: drawBode, POLAR: drawPolar })[S.cm.tab](ctx, w, h);
+  },
+  click(x, y) { const r = hitRect(this.rects, x, y); if (!r) return; if (r.tab) S.cm.tab = r.tab; else S.cm.brg = r.brg; }
+};
+
+/* ---------------- Manual reader (600 x 780) ---------------- */
+PANELS.manual = {
+  rects: [],
+  draw(ctx, w, h) {
+    const pg = MANUAL[UI.page], r = [];
+    ctx.fillStyle = '#f4f1ea'; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#1d3557'; ctx.fillRect(0, 0, w, 62);
+    text(ctx, 'KESTREL BAY CCGT · STATION MANUAL', 24, 20, 13, '#c9a227');
+    text(ctx, pg.title, 24, 44, 21, '#fff');
+    text(ctx, `${UI.page + 1} / ${MANUAL.length}`, w - 20, 44, 14, '#c9d3dc', 'right');
+    const ink = '#1c2530', dimInk = '#5a6672';
+    let y = 80;
+    if (UI.page === 0) {
+      MANUAL.slice(1).forEach((p, i) => {
+        const b = { x: 24, y, w: w - 48, h: 40, page: i + 1 };
+        ctx.fillStyle = i % 2 ? '#ebe6da' : '#e4ddcc'; ctx.fillRect(b.x, b.y, b.w, b.h);
+        text(ctx, `${i + 1}.  ${p.title}`, 40, y + 20, 17, ink);
+        text(ctx, '›', w - 40, y + 20, 22, dimInk, 'right');
+        r.push(b); y += 46;
+      });
+    } else {
+      pg.body.forEach(b => {
+        if (b.startsWith('# ')) { y += 6; y = para(ctx, b.slice(2), 24, y, w - 48, 18, '#1d3557', 22, 'bold') + 4; }
+        else if (b.startsWith('|')) {
+          const [a, c] = b.slice(1).split('|');
+          const y1 = para(ctx, a, 24, y, 190, 15, ink, 19, 'bold'), y2 = para(ctx, c, 226, y, w - 250, 15, ink, 19);
+          y = Math.max(y1, y2) + 5; line(ctx, 24, y - 2, w - 24, y - 2, '#d6cfbf', 1); y += 4;
+        } else {
+          const m = b.match(/^(\d+\.|-) (.*)$/);
+          if (m) { text(ctx, m[1] === '-' ? '•' : m[1], 28, y + 9, 15, '#1d3557'); y = para(ctx, m[2], 54, y, w - 78, 15, ink, 20) + 6; }
+          else y = para(ctx, b, 24, y, w - 48, 15, ink, 20) + 9;
+        }
+      });
+    }
+    const by = h - 64, bw = (w - 48 - 18) / 4;
+    [['PREV', '◀  PREV'], ['TOC', 'CONTENTS'], ['NEXT', 'NEXT  ▶'], ['CLOSE', 'CLOSE  ✕']].forEach(([id, lab], i) => {
+      const b = { x: 24 + i * (bw + 6), y: by, w: bw, h: 48, id };
+      button(ctx, b, lab, { col: id === 'CLOSE' ? '#7b241c' : '#1d3557', size: 15 }); r.push(b);
+    });
+    this.rects = r;
+  },
+  click(x, y) {
+    const r = hitRect(this.rects, x, y);
+    if (!r) return;
+    SFX.page();
+    if (r.page != null) UI.page = r.page;
+    else if (r.id === 'PREV') UI.page = Math.max(0, UI.page - 1);
+    else if (r.id === 'NEXT') UI.page = Math.min(MANUAL.length - 1, UI.page + 1);
+    else if (r.id === 'TOC') UI.page = 0;
+    else if (r.id === 'CLOSE') closeManual();
+  }
+};
+
+/* =========================================================================
+   SOUND - all synthesised with Web Audio, no audio files.
+   Plant noise reaches the control room "through the wall" (low-pass bus).
+   Starts on the first tap / click (browser autoplay rules).
+   ========================================================================= */
+const SFX = (() => {
+  let ac = null, comp, master, plant, room, noiseBuf, prev = null, lastUpd = 0, lastT = 0, barT = 0;
+  const N = {};
+  const LEVELS = [['MED', 0.6], ['HIGH', 1], ['LOW', 0.3], ['OFF', 0]];
+  let lvl = 0;
+
+  const noiseSrc = () => { const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true; s.start(0, Math.random() * 1.9); return s; };
+  const filt = (type, f, q) => { const n = ac.createBiquadFilter(); n.type = type; n.frequency.value = f; if (q) n.Q.value = q; return n; };
+  const gain = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const osc = (type, f) => { const o = ac.createOscillator(); o.type = type; o.frequency.value = f; o.start(); return o; };
+  const chain = (...ns) => { for (let i = 0; i < ns.length - 1; i++) ns[i].connect(ns[i + 1]); return ns[ns.length - 1]; };
+  const set = (p, v, tc) => p.setTargetAtTime(v, ac.currentTime, tc || 0.15);
+
+  function init() {
+    if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try { ac = new AC(); } catch (e) { ac = null; return; }
+    noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+
+    master = gain(LEVELS[lvl][1]); master.connect(ac.destination);
+    comp = ac.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4; comp.connect(master);
+    plant = gain(1); chain(plant, filt('lowpass', 2200, 0.5), comp);      // turbine hall, through the wall
+    room = gain(1); room.connect(comp);                                    // in the control room
+
+    // Control room ambience: air handling rumble and hiss
+    chain(noiseSrc(), filt('lowpass', 450, 0.5), gain(0.05), room);
+    chain(noiseSrc(), filt('bandpass', 1800, 0.4), gain(0.005), room);
+
+    // Gas turbine: combustion rumble, broadband roar, compressor blade-pass whine, start-up SFC whine
+    N.gtRumble = gain(0); chain(noiseSrc(), filt('lowpass', 160, 0.7), N.gtRumble, plant);
+    N.gtRoarF = filt('bandpass', 300, 0.9); N.gtRoar = gain(0); chain(noiseSrc(), N.gtRoarF, N.gtRoar, plant);
+    N.gtWhineO = osc('sawtooth', 100); N.gtWhine = gain(0); chain(N.gtWhineO, filt('lowpass', 1800, 0.7), N.gtWhine, plant);
+    N.sfcO = osc('square', 200); N.sfc = gain(0); chain(N.sfcO, filt('bandpass', 900, 2), N.sfc, plant);
+
+    // Steam turbine: running-speed hum (1X, 2X) and steam flow noise
+    N.st1 = osc('sine', 50); N.st2 = osc('triangle', 100);
+    const stMix = gain(1); N.st1.connect(stMix); chain(N.st2, gain(0.6), stMix);
+    N.stHum = gain(0); chain(stMix, N.stHum, plant);
+    N.stNoiseF = filt('bandpass', 400, 1); N.stNoise = gain(0); chain(noiseSrc(), N.stNoiseF, N.stNoise, plant);
+
+    // Steam to condenser through HP bypass; HRSG safety valve (loud enough to come through the wall unfiltered)
+    N.byp = gain(0); chain(noiseSrc(), filt('highpass', 600, 0.5), filt('lowpass', 5000, 0.5), N.byp, plant);
+    N.sv = gain(0); chain(noiseSrc(), filt('highpass', 350, 0.5), N.sv, comp);
+
+    // Generator transformer hum (100 Hz + harmonics on a 50 Hz system)
+    N.tx = gain(0);
+    [[100, 1], [200, 0.5], [300, 0.35], [400, 0.15]].forEach(([f, a]) => chain(osc('sine', f), gain(a), N.tx));
+    N.tx.connect(plant);
+
+    // Pump motors
+    N.pumpO = osc('sawtooth', 99); N.pump = gain(0); chain(N.pumpO, filt('lowpass', 400, 1), N.pump, plant);
+
+    // Annunciator horn
+    N.hornO = osc('square', 880); N.horn = gain(0); chain(N.hornO, filt('bandpass', 1100, 1.2), N.horn, room);
+  }
+
+  // ---- one-shots
+  function burst(dur, type, f, q, g0, dest, sweepTo, delay) {
+    const t = ac.currentTime + (delay || 0), s = ac.createBufferSource(); s.buffer = noiseBuf;
+    const fl = filt(type, f, q);
+    if (sweepTo) { fl.frequency.setValueAtTime(f, t); fl.frequency.exponentialRampToValueAtTime(sweepTo, t + dur); }
+    const g = gain(0);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(g0, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    chain(s, fl, g, dest || plant); s.start(t, Math.random() * 1.5); s.stop(t + dur + 0.05);
+  }
+  function tone(f0, f1, dur, g0, type, dest, delay) {
+    const t = ac.currentTime + (delay || 0), o = ac.createOscillator(); o.type = type || 'sine';
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = gain(0);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(g0, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    chain(o, g, dest || plant); o.start(t); o.stop(t + dur + 0.05);
+  }
+  const ok = () => ac && ac.state === 'running' && LEVELS[lvl][1] > 0;
+  function click() { if (!ok()) return; burst(0.03, 'highpass', 2500, 0.7, 0.25, room); tone(2200, 1800, 0.025, 0.06, 'square', room); }
+  function page() { if (!ok()) return; burst(0.2, 'bandpass', 3500, 0.8, 0.2, room, 1400); }
+  function clunk() {   // circuit breaker: spring release, contact slam, latch
+    tone(95, 45, 0.35, 0.9); burst(0.18, 'lowpass', 900, 1, 0.75);
+    burst(0.1, 'bandpass', 1800, 2, 0.25, plant, null, 0.07);
+  }
+  function pumpStart() { tone(60, 38, 0.45, 0.5); burst(0.25, 'lowpass', 300, 1, 0.4); tone(40, 99, 1.6, 0.08, 'sawtooth'); }
+  function pumpStop() { burst(0.3, 'lowpass', 250, 1, 0.25); tone(99, 30, 2.5, 0.06, 'sawtooth'); }
+  function ignition() { burst(0.9, 'lowpass', 150, 1, 1.0, plant, 1200); tone(70, 32, 0.8, 0.6); }
+  function slam() {    // trip: stop valves slam shut, then steam vents
+    burst(0.2, 'bandpass', 600, 1.5, 0.9); tone(140, 55, 0.35, 0.8);
+    burst(1.2, 'highpass', 1800, 0.5, 0.18, plant, null, 0.1);
+  }
+
+  function update() {
+    if (!ac || ac.state !== 'running') return;
+    const now = ac.currentTime, dt = Math.min(0.2, now - lastT); lastT = now;
+    const g = S.gt, st = S.st;
+
+    // events from state changes (a scenario reset replaces S, so no sounds then)
+    const snap = { s: S, gcb: S.cb.GT, scb: S.cb.ST, c1: S.cct.C1, c2: S.cct.C2, flame: g.flame,
+                   gtT: g.tripped, stT: st.tripped, pumps: Object.keys(PUMPS).map(k => S.pump[k].run) };
+    if (prev && prev.s === S && LEVELS[lvl][1] > 0) {
+      if (['gcb', 'scb', 'c1', 'c2'].some(k => snap[k] !== prev[k])) clunk();
+      snap.pumps.forEach((r, i) => { if (r !== prev.pumps[i]) (r ? pumpStart : pumpStop)(); });
+      if (snap.flame && !prev.flame) ignition();
+      if ((snap.gtT && !prev.gtT) || (snap.stT && !prev.stT)) slam();
+    }
+    prev = snap;
+
+    // annunciator horn: steady pulse for warnings, two-tone yelp for critical; silenced by ACK
+    const un = Object.values(S.alarms).filter(a => a.active && !a.acked);
+    let hg = 0, hf = 880;
+    if (un.length) {
+      if (un.some(a => a.sev === 'crit')) { hf = (now * 4) % 2 < 1 ? 740 : 990; hg = 0.16; }
+      else hg = (now * 2) % 2 < 1 ? 0.12 : 0;
+    }
+    N.hornO.frequency.setTargetAtTime(hf, now, 0.005);
+    N.horn.gain.setTargetAtTime(hg, now, 0.008);
+
+    // barring gear ratchet
+    if (st.state === 'BARRING' && st.rpm > 5 && LEVELS[lvl][1] > 0) {
+      barT -= dt;
+      if (barT <= 0) { barT = 0.65; burst(0.025, 'bandpass', 2400, 4, 0.12); burst(0.05, 'lowpass', 300, 1, 0.08, plant, null, 0.02); }
+    }
+
+    if (now - lastUpd < 0.05) return;
+    lastUpd = now;
+    const gr = Math.min(1.1, g.rpm / 3000), sr = Math.min(1.1, st.rpm / 3000);
+    set(N.gtRumble.gain, g.flame ? 0.35 + 0.55 * g.mw / GT.RATED : 0, g.flame ? 0.3 : 0.08);
+    set(N.gtRoarF.frequency, 150 + g.rpm * 0.18);
+    set(N.gtRoar.gain, 0.22 * Math.min(1, gr * 1.2) * (g.flame ? 1.3 : 0.8));
+    set(N.gtWhineO.frequency, Math.max(20, g.rpm / 60 * 23));
+    set(N.gtWhine.gain, 0.02 * Math.min(1, gr));
+    const sfcOn = ['CRANK', 'PURGE', 'IGNITE'].includes(g.state) || (g.state === 'ACCEL' && g.rpm < 2100);
+    set(N.sfcO.frequency, 200 + g.rpm * 0.5); set(N.sfc.gain, sfcOn ? 0.025 : 0, 0.3);
+    set(N.st1.frequency, Math.max(1, st.rpm / 60)); set(N.st2.frequency, Math.max(2, st.rpm / 30));
+    set(N.stHum.gain, 0.12 * sr);
+    set(N.stNoiseF.frequency, 200 + st.rpm * 0.12); set(N.stNoise.gain, 0.08 * sr + 0.12 * S.stFlow / 150);
+    set(N.byp.gain, 0.45 * Math.min(1, S.bpFlow / 120), 0.2);
+    set(N.sv.gain, S.sv > 0 ? Math.min(0.9, 0.3 + S.sv / 150) : 0, 0.1);
+    const busLive = S.cct.C1 || S.cct.C2 || S.cb.GT || S.cb.ST;
+    set(N.tx.gain, busLive ? 0.015 + 0.025 * Math.min(1, Math.abs(S.net) / 400) : 0, 0.5);
+    set(N.pump.gain, 0.012 * Object.keys(PUMPS).filter(k => S.pump[k].run).length);
+  }
+
+  function cycle() {
+    lvl = (lvl + 1) % LEVELS.length;
+    init();
+    if (master) master.gain.setTargetAtTime(LEVELS[lvl][1], ac.currentTime, 0.05);
+    return label();
+  }
+  const label = () => 'SOUND ' + LEVELS[lvl][0];
+  return { init, update, click, page, cycle, label };
+})();
+
+['pointerdown', 'touchend', 'click', 'keydown'].forEach(e => document.addEventListener(e, () => SFX.init(), true));
+
+/* =========================================================================
+   A-FRAME COMPONENTS, MANUAL READER, VIEWPOINTS
+   ========================================================================= */
+AFRAME.registerSystem('plant', {
+  init() { loadScenario(SCENARIOS.length - 1); },
+  tick(t, dt) {
+    if (!dt) return;
+    let rem = Math.min(dt, 100) / 1000 * UI.mul;
+    while (rem > 0) { const d = Math.min(rem, 0.1); stepPlant(d); rem -= d; }
+    SFX.update();
+  }
+});
+
+AFRAME.registerComponent('screen', {
+  schema: { type: { type: 'string' }, w: { default: 1 }, h: { default: 0.6 }, ppm: { default: 512 }, rate: { default: 150 } },
+  init() {
+    const d = this.data, c = document.createElement('canvas');
+    c.width = Math.round(d.w * d.ppm); c.height = Math.round(d.h * d.ppm);
+    this.c = c; this.ctx = c.getContext('2d'); this.last = -1e9;
+    this.tex = new THREE.CanvasTexture(c);
+    if (THREE.SRGBColorSpace) this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.tex.anisotropy = 4;
+    this.el.setObject3D('mesh', new THREE.Mesh(new THREE.PlaneGeometry(d.w, d.h), new THREE.MeshBasicMaterial({ map: this.tex })));
+    this.el.addEventListener('click', e => {
+      const i = e.detail && e.detail.intersection, p = PANELS[d.type];
+      if (!i || !i.uv || !p.click || !this.el.object3D.visible) return;
+      SFX.click();
+      p.click(i.uv.x * c.width, (1 - i.uv.y) * c.height);
+      document.querySelectorAll('[screen]').forEach(s => { if (s.components.screen) s.components.screen.last = -1e9; });
+    });
+  },
+  tick(t) {
+    if (t - this.last < this.data.rate || !this.el.object3D.visible) return;
+    this.last = t;
+    PANELS[this.data.type].draw(this.ctx, this.c.width, this.c.height, t);
+    this.tex.needsUpdate = true;
+  }
+});
+
+AFRAME.registerComponent('thumbstick-move', {
+  init() {
+    this.ax = [0, 0]; this.snapped = false;
+    this.fwd = new THREE.Vector3(); this.right = new THREE.Vector3(); this.up = new THREE.Vector3(0, 1, 0);
+    const L = this.el.querySelector('#left'), R = this.el.querySelector('#right');
+    L.addEventListener('thumbstickmoved', e => { this.ax = [e.detail.x, e.detail.y]; });
+    R.addEventListener('thumbstickmoved', e => {
+      const x = e.detail.x;
+      if (Math.abs(x) > 0.7 && !this.snapped) { this.snapped = true; this.el.object3D.rotation.y -= Math.sign(x) * Math.PI / 6; }
+      if (Math.abs(x) < 0.3) this.snapped = false;
+    });
+  },
+  tick(t, dt) {
+    const [x, y] = this.ax;
+    if (!dt || (Math.abs(x) < 0.15 && Math.abs(y) < 0.15)) return;
+    this.el.sceneEl.camera.getWorldDirection(this.fwd);
+    this.fwd.y = 0; this.fwd.normalize();
+    this.right.crossVectors(this.fwd, this.up);
+    const s = 1.6 * dt / 1000;
+    this.el.object3D.position.addScaledVector(this.fwd, -y * s).addScaledVector(this.right, x * s);
+  }
+});
+
+AFRAME.registerComponent('grid-floor', {
+  init() {
+    const c = document.createElement('canvas'); c.width = c.height = 256;
+    const g = c.getContext('2d');
+    g.fillStyle = '#2a3138'; g.fillRect(0, 0, 256, 256);
+    g.strokeStyle = '#1c2227'; g.lineWidth = 6; g.strokeRect(0, 0, 256, 256);
+    const tex = new THREE.CanvasTexture(c);
+    if (THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(23, 23);
+    const apply = () => {
+      const mesh = this.el.getObject3D('mesh');
+      if (!mesh) return false;
+      mesh.material.map = tex; mesh.material.needsUpdate = true; return true;
+    };
+    if (!apply()) this.el.addEventListener('object3dset', apply);
+  }
+});
+
+/* ---- Manual reader: floats in front of the viewer ---- */
+function openManual() {
+  const view = document.getElementById('manualView'), scr = document.getElementById('manualScreen');
+  const scene = document.querySelector('a-scene'), cam = scene.camera;
+  const p = new THREE.Vector3(), d = new THREE.Vector3();
+  cam.getWorldPosition(p); cam.getWorldDirection(d);
+  d.y = 0; if (d.lengthSq() < 1e-4) d.set(0, 0, -1); d.normalize();
+  view.object3D.position.set(p.x + d.x * 1.1, p.y - 0.12, p.z + d.z * 1.1);
+  view.object3D.lookAt(p.x, p.y - 0.12, p.z);
+  view.object3D.visible = true;
+  scr.classList.add('clickable');
+  UI.manualOpen = true;
+  SFX.page();
+  scr.components.screen.last = -1e9;
+}
+function closeManual() {
+  const view = document.getElementById('manualView'), scr = document.getElementById('manualScreen');
+  view.object3D.visible = false; view.object3D.position.set(0, -50, 0);
+  scr.classList.remove('clickable');
+  UI.manualOpen = false;
+}
+
+/* ---- Viewpoints (for phone / desktop, and handy in VR too) ---- */
+const VIEWS = {
+  desk:  [0, 0.9, 0],
+  mimic: [0, -2.3, 0],
+  pcms:  [-2.98, -1.12, 70],
+  cm:    [2.41, 1.77, -95],
+  instr: [-2.39, 1.5, 120]
+};
+function goView(k) {
+  const [x, z, yaw] = VIEWS[k], rig = document.getElementById('rig'), cam = document.getElementById('cam');
+  rig.object3D.position.set(x, 0, z);
+  rig.object3D.rotation.set(0, yaw * Math.PI / 180, 0);
+  const lc = cam.components['look-controls'];
+  if (lc) { lc.yawObject.rotation.y = 0; lc.pitchObject.rotation.x = 0; }
+  cam.object3D.position.set(0, 1.6, 0);
+}
+
+/* ---- Procedural room dressing ---- */
+document.addEventListener('DOMContentLoaded', () => {
+  const room = document.getElementById('room');
+  const leds = ['#2ecc71', '#2ecc71', '#2ecc71', '#f1c40f', '#3498db'];
+  [-1, 1].forEach(side => {
+    for (let z = -3.6; z <= 3.7; z += 0.85) {
+      const cab = document.createElement('a-box');
+      cab.setAttribute('width', 0.6); cab.setAttribute('height', 2.1); cab.setAttribute('depth', 0.8);
+      cab.setAttribute('position', `${side * 5.6} 1.05 ${z}`);
+      cab.setAttribute('material', 'color: #5b6470; roughness: 0.7; metalness: 0.2');
+      room.appendChild(cab);
+      for (let k = 0; k < 4; k++) {
+        const led = document.createElement('a-plane');
+        led.setAttribute('width', 0.04); led.setAttribute('height', 0.04);
+        led.setAttribute('position', `${side * (5.6 - 0.301)} ${1.5 + k * 0.08} ${z - 0.25}`);
+        led.setAttribute('rotation', `0 ${-side * 90} 0`);
+        led.setAttribute('material', `shader: flat; color: ${leds[(k + Math.round(z * 10)) % leds.length]}`);
+        room.appendChild(led);
+      }
+    }
+  });
+  [-2.5, 0, 2.5].forEach(z => {
+    const strip = document.createElement('a-box');
+    strip.setAttribute('width', 9); strip.setAttribute('height', 0.05); strip.setAttribute('depth', 0.35);
+    strip.setAttribute('position', `0 4.17 ${z}`);
+    strip.setAttribute('material', 'shader: flat; color: #f4f8ff');
+    room.appendChild(strip);
+  });
+
+  // operator desk arc: 5 bays around the operator position
+  const bays = [
+    ['gtMon', 'gtCtl'], ['hrsgMon', 'bopCtl'], ['stationMon', null], ['stMon', 'stCtl'], ['annun', 'elecCtl']
+  ];
+  const desk = document.getElementById('desk');
+  bays.forEach(([mon, ctl], i) => {
+    const th = (i - 2) * 32, r = 2.4, rad = th * Math.PI / 180;
+    const bay = document.createElement('a-entity');
+    bay.setAttribute('position', `${(r * Math.sin(rad)).toFixed(3)} 1.3 ${(0.9 - r * Math.cos(rad)).toFixed(3)}`);
+    bay.setAttribute('rotation', `0 ${-th} 0`);
+    bay.innerHTML = `
+      <a-box width="1.31" height="0.78" depth="0.04" position="0 0 -0.03" material="color: #15191d"></a-box>
+      <a-entity class="clickable" screen="type: ${mon}; w: 1.25; h: 0.72"></a-entity>
+      <a-box width="1.36" height="0.05" depth="0.75" position="0 -0.55 0.3" material="color: #6b7178; roughness: 0.6"></a-box>
+      <a-box width="1.36" height="0.8" depth="0.6" position="0 -0.98 0.25" material="color: #3c4249"></a-box>` +
+      (ctl ? `
+      <a-box width="1.24" height="0.48" depth="0.02" position="0 -0.465 0.34" rotation="-70 0 0" material="color: #15191d"></a-box>
+      <a-entity class="clickable" screen="type: ${ctl}; w: 1.2; h: 0.44; rate: 200" position="0 -0.45 0.345" rotation="-70 0 0"></a-entity>` : `
+      <a-box width="0.94" height="0.48" depth="0.02" position="-0.2 -0.465 0.34" rotation="-70 0 0" material="color: #15191d"></a-box>
+      <a-entity class="clickable" screen="type: brief; w: 0.9; h: 0.44; rate: 250" position="-0.2 -0.45 0.345" rotation="-70 0 0"></a-entity>
+      <a-box width="0.3" height="0.05" depth="0.22" position="0.44 -0.5 0.33" rotation="0 -12 0" material="color: #1d3557">
+        <a-entity class="clickable" screen="type: bookCover; w: 0.28; h: 0.2; ppm: 400; rate: 5000" position="0 0.026 0" rotation="-90 0 0"></a-entity>
+      </a-box>`);
+    desk.appendChild(bay);
+  });
+
+  const scene = document.querySelector('a-scene'), ui = document.getElementById('ui');
+  scene.addEventListener('enter-vr', () => ui.style.display = 'none');
+  scene.addEventListener('exit-vr', () => ui.style.display = '');
+  document.querySelectorAll('#ui button[data-view]').forEach(b => b.addEventListener('click', () => goView(b.dataset.view)));
+  document.getElementById('btnManual').addEventListener('click', () => UI.manualOpen ? closeManual() : openManual());
+  const bs = document.getElementById('btnSound');
+  bs.textContent = SFX.label();
+  bs.addEventListener('click', () => { bs.textContent = SFX.cycle(); });
+  setInterval(() => { bs.textContent = SFX.label(); }, 1000);
+});
+
+</script>
+</head>
+<body>
+<div id="ui">
+  <div class="bar">
+    <button data-view="desk">Desk</button>
+    <button data-view="mimic">Mimics</button>
+    <button data-view="pcms">PCMS</button>
+    <button data-view="cm">CM station</button>
+    <button data-view="instr">Instructor</button>
+    <button id="btnManual">Manual</button>
+    <button id="btnSound">SOUND MED</button>
+  </div>
+  <div class="hint"><b>Phone:</b> drag to look, tap screens and buttons. <b>Mac:</b> drag + WASD. <b>Quest:</b> Enter VR, trigger to click, left stick walk, right stick turn.</div>
+</div>
+
+<a-scene plant renderer="antialias: true; colorManagement: true"
+         cursor="rayOrigin: mouse" raycaster="objects: .clickable; far: 20"
+         background="color: #101418" loading-screen="dotsColor: #4fc3f7; backgroundColor: #0b1118">
+
+  <a-entity light="type: hemisphere; color: #e8eef5; groundColor: #30363c; intensity: 1.4"></a-entity>
+  <a-entity light="type: directional; intensity: 0.6" position="1 4 2"></a-entity>
+
+  <a-entity id="room">
+    <a-plane grid-floor width="14" height="14" rotation="-90 0 0" material="color: #ffffff; roughness: 0.9"></a-plane>
+    <a-plane width="14" height="14" position="0 4.2 0" rotation="90 0 0" material="color: #3a4148; roughness: 1"></a-plane>
+    <a-box width="12.6" height="4.2" depth="0.1" position="0 2.1 -5.05" material="color: #9aa3ab; roughness: 0.95"></a-box>
+    <a-box width="12.6" height="4.2" depth="0.1" position="0 2.1 6.05" material="color: #9aa3ab; roughness: 0.95"></a-box>
+    <a-box width="0.1" height="4.2" depth="11.2" position="-6.05 2.1 0.5" material="color: #8d969e; roughness: 0.95"></a-box>
+    <a-box width="0.1" height="4.2" depth="11.2" position="6.05 2.1 0.5" material="color: #8d969e; roughness: 0.95"></a-box>
+  </a-entity>
+
+  <!-- Wall mimics -->
+  <a-box width="5.4" height="2.4" depth="0.08" position="-2.75 2.75 -4.96" material="color: #1b2229"></a-box>
+  <a-entity class="clickable" screen="type: process; w: 5.2; h: 2.2; ppm: 256; rate: 250" position="-2.75 2.75 -4.91"></a-entity>
+  <a-box width="5.4" height="2.4" depth="0.08" position="2.75 2.75 -4.96" material="color: #1b2229"></a-box>
+  <a-entity class="clickable" screen="type: elec; w: 5.2; h: 2.2; ppm: 256; rate: 250" position="2.75 2.75 -4.91"></a-entity>
+
+  <!-- Operator desk arc (built in script) -->
+  <a-entity id="desk"></a-entity>
+
+  <!-- PCMS rack -->
+  <a-entity position="-4.3 0 -1.6" rotation="0 70 0">
+    <a-box width="1.15" height="2.1" depth="0.7" position="0 1.05 -0.35" material="color: #4a525c; roughness: 0.7; metalness: 0.2"></a-box>
+    <a-box width="1.06" height="1.36" depth="0.02" position="0 1.4 0.005" material="color: #15191d"></a-box>
+    <a-entity class="clickable" screen="type: pcms; w: 1.0; h: 1.3; ppm: 400; rate: 200" position="0 1.4 0.02"></a-entity>
+  </a-entity>
+
+  <!-- CM workstation -->
+  <a-entity position="3.9 1.35 1.9" rotation="0 -95 0">
+    <a-box width="1.46" height="0.85" depth="0.04" position="-0.73 0 -0.03" material="color: #15191d"></a-box>
+    <a-entity class="clickable" screen="type: cmTrain; w: 1.4; h: 0.79; ppm: 402; rate: 250" position="-0.73 0 0"></a-entity>
+    <a-box width="1.46" height="0.85" depth="0.04" position="0.73 0 -0.03" material="color: #15191d"></a-box>
+    <a-entity class="clickable" screen="type: cmPlot; w: 1.4; h: 0.79; ppm: 402; rate: 250" position="0.73 0 0"></a-entity>
+    <a-box width="3.0" height="0.05" depth="0.75" position="0 -0.55 0.3" material="color: #6b7178; roughness: 0.6"></a-box>
+    <a-box width="3.0" height="0.8" depth="0.6" position="0 -0.98 0.25" material="color: #3c4249"></a-box>
+  </a-entity>
+
+  <!-- Instructor station -->
+  <a-entity position="-3.6 1.3 2.2" rotation="0 120 0">
+    <a-box width="1.46" height="0.86" depth="0.04" position="0 0 -0.03" material="color: #15191d"></a-box>
+    <a-entity class="clickable" screen="type: instr; w: 1.4; h: 0.8; rate: 250"></a-entity>
+    <a-box width="1.6" height="0.05" depth="0.75" position="0 -0.55 0.3" material="color: #7a6b58; roughness: 0.6"></a-box>
+    <a-box width="1.6" height="0.8" depth="0.6" position="0 -0.98 0.25" material="color: #3c4249"></a-box>
+  </a-entity>
+
+  <!-- Floating manual reader -->
+  <a-entity id="manualView" position="0 -50 0" visible="false">
+    <a-box width="1.06" height="1.36" depth="0.03" position="0 0 -0.02" material="color: #2a1f14"></a-box>
+    <a-entity id="manualScreen" screen="type: manual; w: 1.0; h: 1.3; ppm: 600; rate: 300"></a-entity>
+  </a-entity>
+
+  <!-- Player rig -->
+  <a-entity id="rig" position="0 0 0.9" thumbstick-move>
+    <a-entity id="cam" camera look-controls="magicWindowTrackingEnabled: true" wasd-controls position="0 1.6 0"></a-entity>
+    <a-entity id="left"  laser-controls="hand: left"  raycaster="objects: .clickable; far: 20; lineColor: #4fc3f7"></a-entity>
+    <a-entity id="right" laser-controls="hand: right" raycaster="objects: .clickable; far: 20; lineColor: #4fc3f7"></a-entity>
+  </a-entity>
+</a-scene>
+</body>
+</html>
