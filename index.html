@@ -57,11 +57,11 @@ const ALARM_DEFS = [
   ['CW_TRIP',   'CW PUMP TRIP',         'warn'],
   ['VAC_LOW',   'COND VACUUM LOW',      'warn'],
   ['BYP_BLK',   'BYPASS BLOCKED',       'crit'],
-  ['VACP_OFF',  'VAC PUMP OFF',         'warn'],
+  ['PROT_DEF',  'PROTECTION DEFEATED',  'crit'],
   ['ST_TRIP',   'ST TRIP',              'crit'],
   ['ST_VIB',    'ST VIB ALERT',         'warn'],
   ['ST_ECC',    'ST ECC HIGH',          'warn'],
-  ['ROTOR_STAT','ST ROTOR STATIONARY',  'warn'],
+  ['FIRE',      'FIRE / EXPLOSION',     'crit'],
   ['F_LOW',     'GRID FREQ LOW',        'warn'],
   ['F_HIGH',    'GRID FREQ HIGH',       'warn'],
   ['CCT_OL',    'CIRCUIT OVERLOAD',     'crit'],
@@ -88,7 +88,9 @@ function makeState(hot) {
     vib: [0, 0, 0, 0], phase: [0, 0, 0, 0], live: [null, null, null, null],
     latch: BRG.map(() => ({ a: false, t: false })),
     hist: [], histTimer: 0, bode: { up: [], down: [] }, cm: { tab: 'TRENDS', brg: FAULT_BRG },
-    net: 0, aux: 0, tgt: null, msg: '', msgT: 0, alarms: {}, scn: null
+    net: 0, aux: 0, tgt: null, msg: '', msgT: 0, alarms: {}, scn: null,
+    ovr: { purge: false, os: false, vib: false, hp: false, lvl: false, bpf: false },   // protections defeated (instructor)
+    gasAcc: 0, dryT: 0, rubT: 0, boom: null, dead: { GT: false, ST: false, HRSG: false }, log: [], events: []
   };
   Object.keys(PUMPS).forEach(k => s.pump[k] = { run: hot && ['CWA', 'CWB', 'CEPA', 'BFPA', 'VAC'].includes(k), trip: false });
   ALARM_DEFS.forEach(([id, label, sev]) => s.alarms[id] = { label, sev, active: false, acked: true });
@@ -106,6 +108,37 @@ function allAcked() { return Object.values(S.alarms).every(a => a.acked); }
 function ackAll() { Object.values(S.alarms).forEach(a => a.acked = true); }
 
 let ALARM_DT = 0.1;
+function logEv(m) { S.log.push(`${fmtClock(S.t)}  ${m}`); if (S.log.length > 14) S.log.shift(); }
+function fmtClock(t) { const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`; }
+const OVR = {
+  purge: ['GT purge sequence bypassed', 'The purge sweeps unburnt fuel out of the GT and HRSG before ignition.'],
+  os:    ['ST overspeed trip defeated', 'The overspeed trip shuts the steam valves before centrifugal stress breaks the rotor.'],
+  vib:   ['ST vibration trip defeated', 'The vibration trip stops the machine before a bearing wipes and the rotor rubs.'],
+  hp:    ['HP safety valves gagged + pressure trip defeated', 'Safety valves and the high-pressure trip keep the drum below its design pressure.'],
+  lvl:   ['Drum low-level trip defeated', 'The low-level trip stops firing before the boiler tubes boil dry and overheat.'],
+  bpf:   ['HP bypass failed closed (fault)', 'The HP bypass dumps steam to the condenser whenever the ST cannot take it.']
+};
+function ovrCmd(k) {
+  S.ovr[k] = !S.ovr[k];
+  logEv((S.ovr[k] ? 'DEFEATED: ' : 'Restored: ') + OVR[k][0]);
+  say(S.ovr[k] ? `INSTRUCTOR: ${OVR[k][0]}` : `INSTRUCTOR: protection restored`);
+}
+function catastrophe(kind, title, cause) {
+  if (S.boom) return;
+  const defeated = Object.keys(S.ovr).filter(k => S.ovr[k]).map(k => OVR[k][0]);
+  S.boom = { kind, title, cause, t: 0, at: S.t, defeated };
+  logEv('*** ' + title + ' ***');
+  S.events.push('explosion');
+  // consequences
+  if (kind === 'gas' || kind === 'drum' || kind === 'tubes') { S.dead.HRSG = true; S.dead.GT = kind === 'gas'; }
+  if (kind === 'overspeed' || kind === 'rub') S.dead.ST = true;
+  const g = S.gt, st = S.st;
+  if (g.flame || g.state !== 'OFF') { g.tripped = false; gtTrip('STATION EMERGENCY'); }
+  if (S.cb.ST || st.rpm > 40) { st.tripped = false; stTrip('STATION EMERGENCY'); }
+  if (S.dead.ST) { st.state = 'STOPPED'; }
+  if (S.dead.HRSG) { S.drumP = 0; S.gen = 0; S.drumL = 0; S.bp = 0; }
+  say(`${title} - STATION EMERGENCY. Evacuate the turbine hall.`);
+}
 function setAlarm(id, on) {
   // 2 s clear delay stops chattering alarms re-flashing
   const a = S.alarms[id];
@@ -152,7 +185,9 @@ function gtPermissives() {
 function gtTrip(cause) {
   const g = S.gt;
   if (g.tripped) return;
+  if (g.flame) S.gasAcc += 0.25 + 0.6 * g.mw / GT.RATED;      // fuel in the lines and combustors burns no more
   g.tripped = true; g.cause = cause; g.flame = false; g.mw = 0;
+  logEv('GT trip: ' + cause);
   S.cb.GT = false;
   g.state = g.rpm > 1 ? 'COAST' : 'OFF';
   say('GT TRIP - ' + cause);
@@ -161,7 +196,8 @@ function gtCmd(c) {
   const g = S.gt;
   switch (c) {
     case 'START': {
-      if (g.state !== 'OFF') return say('GT already running');
+      if (S.dead.GT || S.dead.HRSG) return say('GT / HRSG destroyed - no start possible');
+      if (g.state !== 'OFF' && !(g.state === 'COAST' && !g.flame)) return say('GT already running');
       const bad = gtPermissives().find(p => !p[1]);
       if (bad) return say('GT start blocked: ' + bad[0]);
       g.state = 'CRANK'; say('GT start: SFC cranking to purge speed');
@@ -206,6 +242,7 @@ function stTrip(cause) {
   const g = S.st;
   if (g.tripped) return;
   g.tripped = true; g.cause = cause; g.tripTimer = 0;
+  logEv('ST trip: ' + cause);
   S.cb.ST = false; g.mw = 0; S.stValve = 0; S.stVT = 0;
   if (g.rpm > STC.BARRING + 5) stCoast();
   say('ST TRIP - ' + cause);
@@ -219,6 +256,7 @@ function stCmd(c) {
       else say('Barring only available at standstill or turning speed');
       return;
     case 'RUN UP': {
+      if (S.dead.ST || S.dead.HRSG) return say('Plant destroyed - no run-up possible');
       const bad = stPermissives().find(p => !p[1]);
       if (bad) return say('ST run-up blocked: ' + bad[0]);
       g.state = 'RUNNING UP'; S.bode.up = []; return say('ST steam admitted - running up');
@@ -314,19 +352,23 @@ function stepPlant(dt) {
 
   // ---- Gas turbine sequence
   switch (g.state) {
-    case 'OFF':    g.rpm = Math.max(0, g.rpm - 20 * dt); break;
+    case 'OFF':    g.rpm = Math.max(0, g.rpm - 20 * dt); S.gasAcc *= Math.exp(-dt / 900); break;
     case 'CRANK':
-      g.rpm = Math.min(GT.PURGE_RPM, g.rpm + 40 * dt);
-      if (g.rpm >= GT.PURGE_RPM) { g.state = 'PURGE'; g.timer = 20; say('GT purge in progress'); }
+      g.rpm = g.rpm > GT.PURGE_RPM ? Math.max(GT.PURGE_RPM, g.rpm - (6 + 0.03 * g.rpm) * dt) : Math.min(GT.PURGE_RPM, g.rpm + 40 * dt);
+      if (g.rpm >= GT.PURGE_RPM) {
+        if (S.ovr.purge) { g.state = 'IGNITE'; g.timer = 3; say('GT purge BYPASSED - igniting'); logEv('GT ignition without purge'); }
+        else { g.state = 'PURGE'; g.timer = 20; say('GT purge in progress'); }
+      }
       break;
     case 'PURGE':
-      g.timer -= dt;
+      g.timer -= dt; S.gasAcc *= Math.exp(-dt / 3);
       if (g.timer <= 0) { g.state = 'IGNITE'; g.timer = 3; say('GT ignition'); }
       break;
     case 'IGNITE':
       g.timer -= dt;
       if (g.timer <= 0) {
-        if (S.fgSupply - 1 < 18) gtTrip('IGNITION FAILURE');
+        if (S.gasAcc > 0.4) { catastrophe('gas', 'GAS EXPLOSION IN GT EXHAUST & HRSG', 'Unburnt fuel left from the previous trip was not purged. The ignition lit it inside the exhaust duct and HRSG casing.'); break; }
+        if (S.fgSupply - 1 < 18) { S.gasAcc += 0.5; gtTrip('IGNITION FAILURE'); }
         else { g.flame = true; g.state = 'ACCEL'; say('GT flame established - accelerating'); }
       }
       break;
@@ -337,6 +379,7 @@ function stepPlant(dt) {
     case 'FSNL':   g.rpm += (GT.SYNC - g.rpm) * Math.min(1, dt * 0.6) + noise(0.4); break;
     case 'LOADED': case 'UNLOAD': g.rpm = S.f * 60; break;
     case 'COAST':
+      S.gasAcc *= Math.exp(-dt / 120);
       g.rpm = Math.max(0, g.rpm - (6 + 0.03 * g.rpm) * dt);
       if (g.rpm < 1) { g.state = 'OFF'; g.rpm = 0; say('GT stopped'); }
       break;
@@ -369,15 +412,17 @@ function stepPlant(dt) {
   else if (['RUNNING UP', 'AT SPEED', 'OS TEST'].includes(st.state) && S.drumP > 15) stFlow = 6;
 
   // HP bypass to condenser
-  const bpBlocked = S.vac > 30 || !sysRun('CW');
+  const bpBlocked = S.vac > 30 || !sysRun('CW') || S.ovr.bpf;
   const bpSP = S.cb.ST && S.stValve > 0.95 ? 130 : S.pSP;
   const err = S.drumP - bpSP;
   if (bpBlocked) { S.bp = 0; S.bpI = 0; }
   else { S.bpI = clamp(S.bpI + 0.004 * err * dt, 0, 1); S.bp = clamp(0.03 * err + S.bpI, 0, 1); }
   const bpFlow = S.bp * 1.5 * S.drumP;
-  S.sv = S.drumP > HR.P_SV ? (S.drumP - HR.P_SV) * 12 : 0;
+  S.sv = S.drumP > HR.P_SV && !S.ovr.hp ? (S.drumP - HR.P_SV) * 12 : 0;
+  if (S.dead.HRSG) { S.gen = 0; }
   const dP = (S.gen - stFlow - bpFlow - S.sv - 0.02 * S.drumP) * 0.08 * dt;
-  S.drumP = Math.max(0, S.drumP + dP);
+  S.drumP = S.dead.HRSG ? 0 : Math.max(0, S.drumP + dP);
+  if (S.drumP > 205 && !S.boom) catastrophe('drum', 'HP DRUM RUPTURE', 'Steam had nowhere to go: safety valves gagged and the pressure trip defeated. The drum burst above 200 bar (design about 150 bar).');
   S.stFlow = stFlow; S.bpFlow = bpFlow;
 
   // drum level with feed control
@@ -427,7 +472,9 @@ function stepPlant(dt) {
     S.stValve += clamp(vt2 - S.stValve, -0.04 * dt, 0.03 * dt);
     st.mw = stFlow * 0.93 * clamp(1 - (S.vac - 6) / 60, 0, 1);
   } else st.mw = 0;
-  if (st.rpm > STC.OS_TRIP) stTrip('OVERSPEED');
+  if (st.rpm > STC.OS_TRIP && !S.ovr.os) stTrip('OVERSPEED');
+  if (st.rpm > 3700 && !S.boom) catastrophe('overspeed', 'ST OVERSPEED - ROTOR BURST', 'With the overspeed trip defeated the steam turbine kept accelerating. At about 123 % speed the LP blading and discs failed.');
+  if (S.dead.ST) st.rpm = 0;
   S.lpT = S.cb.ST && S.drumP < 25 ? S.lpT + dt : 0;
   if (S.lpT > 3) stTrip('LOW STEAM PRESSURE');
   if (S.vac > 25 && st.rpm > 600) stTrip('LOW VACUUM');
@@ -457,15 +504,20 @@ function stepPlant(dt) {
     if (a > VIB.TRIP) { S.latch[i].t = true; over = over || b.id; }
   });
   st.tripTimer = over && st.rpm > 300 ? st.tripTimer + dt : 0;
-  if (st.tripTimer > 1) stTrip('VIBRATION ' + over);
+  if (st.tripTimer > 1 && !S.ovr.vib) stTrip('VIBRATION ' + over);
+  S.rubT = Math.max(...S.vib) > 420 && st.rpm > 1500 ? S.rubT + dt : 0;
+  if (S.rubT > 4 && !S.boom) catastrophe('rub', 'ST BEARING WIPE - ROTOR RUB & SHAFT FAILURE', 'With the vibration trip defeated, the failing bearing wiped. The rotor rubbed on its seals, bowed and the shaft failed.');
 
   const mode = (st.state === 'RUNNING UP' || st.state === 'OS TEST') ? 'up' : st.state === 'RUNNING DOWN' ? 'down' : null;
   if (mode && st.rpm > 60) S.bode[mode][Math.round(st.rpm / 25)] = { rpm: st.rpm, a: S.vib.slice(), p: S.phase.slice() };
 
   // ---- GT protection from HRSG / fuel
   if (g.flame && S.fgP < 16) gtTrip('FUEL GAS PRESSURE LOW');
-  if (g.flame && S.drumL < HR.L_LO) gtTrip('HRSG DRUM LEVEL LOW');
-  if (g.flame && S.drumP > HR.P_TRIP) gtTrip('HRSG PRESSURE HIGH');
+  if (g.flame && S.drumL < HR.L_LO && !S.ovr.lvl) gtTrip('HRSG DRUM LEVEL LOW');
+  S.dryT = g.flame && S.drumL < 3 && g.mw > 30 ? S.dryT + dt : Math.max(0, S.dryT - dt);
+  if (S.dryT > 20 && !S.boom) catastrophe('tubes', 'HRSG TUBE FAILURE - DRY FIRING', 'Feed was lost and the low-level trip was defeated. The GT kept firing into tubes with no water, which overheated and ruptured.');
+  if (g.flame && S.drumP > HR.P_TRIP && !S.ovr.hp) gtTrip('HRSG PRESSURE HIGH');
+  if (S.boom) S.boom.t += dt;
 
   // ---- Station output and circuits
   S.aux = Object.keys(PUMPS).reduce((a, k) => a + (S.pump[k].run ? PUMPS[k].mw : 0), 0) + (g.rpm > 1 ? 1 : 0) + 0.5;
@@ -496,11 +548,11 @@ function stepPlant(dt) {
   setAlarm('CW_TRIP', sysTrip('CW'));
   setAlarm('VAC_LOW', S.vac > 15 && (S.drumP > 5 || st.rpm > 600));
   setAlarm('BYP_BLK', bpBlocked && S.drumP > 5);
-  setAlarm('VACP_OFF', !S.pump.VAC.run && S.drumP > 5);
+  setAlarm('PROT_DEF', Object.values(S.ovr).some(Boolean));
   setAlarm('ST_TRIP', st.tripped);
   setAlarm('ST_VIB', S.vib.some(v => v > VIB.ALERT));
   setAlarm('ST_ECC', st.eccValid && st.ecc > STC.ECC_PERMIT);
-  setAlarm('ROTOR_STAT', st.rpm < 1);
+  setAlarm('FIRE', !!S.boom);
   setAlarm('F_LOW', S.f < 49.8);
   setAlarm('F_HIGH', S.f > 50.2);
   setAlarm('CCT_OL', nC2 > 0 && S.net > CCT_RATING * nC2);
@@ -842,6 +894,22 @@ const MANUAL = [
     '# Scenarios',
     '- Cold start, Dispatch, GT trip, BFP trip, Condenser vacuum, Fuel gas low, Frequency event, Grid circuit loss, ST bearing fault, Free play.',
     'Use this manual during any scenario. The relevant alarm response pages are listed in the contents.'
+  ]},
+  { title: 'Destructive training', body: [
+    'SIMULATOR ONLY. The override desk beside the instructor station defeats protections so trainees can see what each one prevents. Defeating a protection raises PROTECTION DEFEATED. Overrides reset when a scenario loads.',
+    '# Recipes',
+    '|Purge bypass|Trip the GT on load, restart at once: gas explosion in the HRSG',
+    '|Overspeed trip|ST at speed, OS TEST: rotor burst at about 3700 rpm',
+    '|Vibration trip|Inject B2 fault and keep running: bearing wipe, shaft failure',
+    '|SVs gagged + bypass fail|Trip the ST at load: HP drum rupture above 200 bar',
+    '|Drum low-level trip|Trip both BFPs at load: dry firing, tube failure',
+    '# After a catastrophe',
+    '- The CCTV on the left wall shows the plant, then the incident report: what happened, which protections were defeated, and the event sequence.',
+    '- Destroyed plant cannot be restarted. Use RESET STATION on the override desk.',
+    '# Lessons',
+    '- Every trip exists because something broke before it existed.',
+    '- An unburnt-fuel explosion needs only fuel, air and a spark. The purge removes the fuel.',
+    '- Never defeat a protection on real plant without an authorised, risk-assessed override.'
   ]}
 ];
 
@@ -1651,6 +1719,187 @@ PANELS.manual = {
 };
 
 /* =========================================================================
+   DESTRUCTIVE TRAINING: protection overrides, CCTV, incident report,
+   screen damage overlay. Sim only - shows WHY each protection exists.
+   ========================================================================= */
+
+/* ---------------- Instructor overrides panel (1.4 x 0.8 m) ---------------- */
+PANELS.ovr = {
+  rects: [],
+  draw(ctx, w, h) {
+    panelBg(ctx, w, h, 'INSTRUCTOR  ·  PROTECTION OVERRIDES  (SIM ONLY)', 18);
+    const r = [];
+    const keys = ['purge', 'os', 'vib', 'hp', 'lvl', 'bpf'];
+    keys.forEach((k, i) => {
+      const y = 42 + i * 46, on = S.ovr[k];
+      const b = { x: 12, y, w: 120, h: 38, k };
+      button(ctx, b, on ? (k === 'bpf' ? 'FAILED' : 'DEFEATED') : (k === 'bpf' ? 'FAIL' : 'DEFEAT'), { on, onCol: '#8e1b1b', size: 14 });
+      r.push(b);
+      text(ctx, OVR[k][0], 144, y + 11, 15, on ? '#ff8a80' : C.text);
+      para(ctx, OVR[k][1], 144, y + 21, w - 156, 11, C.dim, 13, 'normal');
+    });
+    const yb = h - 50;
+    const fb = { x: 12, y: yb, w: 168, h: 38, fault: 1 };
+    button(ctx, fb, S.st.fault ? 'B2 FAULT ON' : 'INJECT B2 FAULT', { on: S.st.fault, onCol: '#8e5a1b', size: 14 }); r.push(fb);
+    const rb = { x: 190, y: yb, w: 150, h: 38, restore: 1 };
+    button(ctx, rb, 'RESTORE ALL', { size: 14 }); r.push(rb);
+    const xb = { x: w - 190, y: yb, w: 178, h: 38, reset: 1 };
+    button(ctx, xb, 'RESET STATION', { col: S.boom ? '#1f6f8b' : '#2c3e50', on: !!S.boom, size: 14 }); r.push(xb);
+    if (S.boom) text(ctx, 'PLANT DESTROYED - see CCTV and incident report', 352, yb + 19, 13, '#ff8a80');
+    this.rects = r;
+  },
+  click(x, y) {
+    const r = hitRect(this.rects, x, y);
+    if (!r) return;
+    if (r.k) ovrCmd(r.k);
+    else if (r.fault) stCmd('FAULT');
+    else if (r.restore) { Object.keys(S.ovr).forEach(k => { if (S.ovr[k]) ovrCmd(k); }); }
+    else if (r.reset) loadScenario(S.scn ? S.scn.i : SCENARIOS.length - 1);
+  }
+};
+
+/* ---------------- CCTV + incident report (2.4 x 1.35 m) ---------------- */
+function rnd(i) { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+const CAM_W = 470;
+function drawExterior(ctx, W, H, t) {
+  const B = S.boom, bt = B ? B.t : 0, g = S.gt;
+  // camera shake at the blast
+  const sh = B ? 14 * Math.exp(-bt / 0.8) : 0;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  ctx.translate((rnd(t * 0.01) - 0.5) * sh, (rnd(t * 0.013 + 4) - 0.5) * sh);
+  // sky and ground (night-time camera, sodium lights)
+  const sky = ctx.createLinearGradient(0, 0, 0, H * 0.7);
+  sky.addColorStop(0, '#0d1520'); sky.addColorStop(1, B ? '#3a2316' : '#1d2836');
+  ctx.fillStyle = sky; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.fillStyle = '#20251f'; ctx.fillRect(-20, H * 0.72, W + 40, H);
+  const gy = H * 0.72;
+  // buildings: GT hall, HRSG + stack, ST hall, admin/control block
+  const bld = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(x, gy - h + (y || 0), w, h); };
+  const hrsgX = 175, stX = 300;
+  bld(40, 0, 130, 70, '#5b636b');                 // GT hall
+  bld(hrsgX, 0, 60, 130, '#6d6458');              // HRSG casing
+  if (!(B && (B.kind === 'gas'))) bld(hrsgX + 18, 0, 22, 200, '#7d848a');   // stack
+  else { bld(hrsgX + 18, 0, 22, 90, '#7d848a'); }
+  bld(stX, 0, 120, 80, '#5b636b');                // ST hall
+  bld(430, 0, 60, 40, '#4b535a');                 // control block (you)
+  ctx.fillStyle = '#ffd38a';
+  for (let i = 0; i < 5; i++) ctx.fillRect(440 + (i % 3) * 14, gy - 30 + Math.floor(i / 3) * 12, 7, 5);
+  text(ctx, 'GT', 105, gy - 20, 12, '#cfd6dc', 'center'); text(ctx, 'HRSG', hrsgX + 30, gy - 20, 12, '#cfd6dc', 'center');
+  text(ctx, 'ST HALL', stX + 60, gy - 20, 12, '#cfd6dc', 'center');
+  // normal stack plume
+  if (!B && g.flame) {
+    for (let i = 0; i < 8; i++) {
+      const a = ((t / 1000 * 0.25 + i / 8) % 1);
+      ctx.fillStyle = `rgba(170,180,190,${0.22 * (1 - a)})`;
+      ctx.beginPath(); ctx.arc(hrsgX + 29 + a * 60, gy - 205 - a * 70, 8 + a * 26, 0, 7); ctx.fill();
+    }
+  }
+  if (S.sv > 0 && !B) {   // safety valves lifting: white steam jets on top of HRSG
+    ctx.fillStyle = 'rgba(235,240,245,0.55)';
+    ctx.beginPath(); ctx.moveTo(hrsgX + 50, gy - 130); ctx.lineTo(hrsgX + 75, gy - 190); ctx.lineTo(hrsgX + 40, gy - 190); ctx.fill();
+  }
+  if (B) {
+    const site = (B.kind === 'overspeed' || B.kind === 'rub') ? { x: stX + 60, y: gy - 70 } : { x: hrsgX + 30, y: gy - 100 };
+    // roof / casing hole
+    ctx.fillStyle = '#141414';
+    if (site.x > 250) { ctx.beginPath(); ctx.moveTo(stX + 35, gy - 80); ctx.lineTo(stX + 60, gy - 50); ctx.lineTo(stX + 90, gy - 80); ctx.fill(); }
+    else ctx.fillRect(hrsgX, gy - 130, 60, 45);
+    // fireball (first ~4 s) then fire
+    if (bt < 4) {
+      const R = 30 + 140 * (1 - Math.exp(-bt * 1.6)), a = Math.max(0, 1 - bt / 4);
+      const fg = ctx.createRadialGradient(site.x, site.y, 0, site.x, site.y, R);
+      fg.addColorStop(0, `rgba(255,255,220,${a})`); fg.addColorStop(0.35, `rgba(255,170,40,${a})`);
+      fg.addColorStop(0.8, `rgba(200,50,10,${a * 0.6})`); fg.addColorStop(1, 'rgba(60,20,10,0)');
+      ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(site.x, site.y, R, 0, 7); ctx.fill();
+      // debris
+      for (let i = 0; i < 24; i++) {
+        const ang = -Math.PI * rnd(i), v = 60 + 160 * rnd(i + 50);
+        const dx = Math.cos(ang) * v * bt, dy = Math.sin(ang) * v * bt + 60 * bt * bt;
+        if (site.y + dy < gy + 10) { ctx.fillStyle = '#2b2b2b'; ctx.fillRect(site.x + dx, site.y + dy, 3 + 4 * rnd(i + 9), 3); }
+      }
+    }
+    const steamy = B.kind === 'drum' || B.kind === 'tubes';
+    // continuing fire
+    if (B.kind !== 'tubes' || bt < 6) {
+      for (let i = 0; i < 14; i++) {
+        const fx = site.x - 30 + 60 * rnd(i), fh = 20 + 35 * rnd(i + 3) * (0.7 + 0.3 * Math.sin(t / 90 + i));
+        ctx.fillStyle = i % 2 ? 'rgba(255,140,30,0.8)' : 'rgba(255,210,80,0.7)';
+        ctx.beginPath(); ctx.moveTo(fx - 7, site.y + 20); ctx.lineTo(fx, site.y + 20 - fh); ctx.lineTo(fx + 7, site.y + 20); ctx.fill();
+      }
+    }
+    // smoke / steam column
+    for (let i = 0; i < 26; i++) {
+      const a = ((t / 1000 * 0.12 + i / 26) % 1), drift = a * a * 160;
+      const col = steamy && i % 2 ? `rgba(220,225,230,${0.4 * (1 - a)})` : `rgba(25,22,20,${0.6 * (1 - a)})`;
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(site.x + drift + 10 * Math.sin(i), site.y - 10 - a * 250, 14 + a * 50, 0, 7); ctx.fill();
+    }
+    // flashing beacon of the fire tender arriving after ~25 s
+    if (bt > 25) {
+      const fx = Math.max(250, W + 30 - (bt - 25) * 20);
+      ctx.fillStyle = '#b71c1c'; ctx.fillRect(fx, gy + 18, 46, 18);
+      ctx.fillStyle = Math.floor(t / 250) % 2 ? '#4fc3f7' : '#1a237e'; ctx.fillRect(fx + 6, gy + 12, 10, 6);
+    }
+  }
+  // static / scanlines
+  ctx.restore();
+  ctx.fillStyle = 'rgba(255,255,255,0.03)';
+  for (let y = 0; y < H; y += 3) ctx.fillRect(0, y, W, 1);
+  if (B && B.t < 1.2) {
+    for (let i = 0; i < 300; i++) { ctx.fillStyle = `rgba(255,255,255,${rnd(i + t) * 0.6})`; ctx.fillRect(rnd(i * 3 + t) * W, rnd(i * 7 + t) * H, 3, 2); }
+    if (B.t < 0.25) { ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fillRect(0, 0, W, H); }
+  }
+  text(ctx, 'CAM 03  BLOCK EXT', 10, 16, 13, '#e6eef5');
+  text(ctx, fmtClock(S.t), W - 10, 16, 13, '#e6eef5', 'right');
+  if (Math.floor(t / 600) % 2) { ctx.fillStyle = '#e5383b'; ctx.beginPath(); ctx.arc(W - 70, 16, 5, 0, 7); ctx.fill(); }
+}
+PANELS.cctv = {
+  draw(ctx, w, h, t) {
+    ctx.fillStyle = '#05080b'; ctx.fillRect(0, 0, w, h);
+    drawExterior(ctx, CAM_W, h, t);
+    const x = CAM_W + 14, mw = w - x - 12, B = S.boom;
+    ctx.fillStyle = C.bg; ctx.fillRect(CAM_W, 0, w - CAM_W, h);
+    if (!B) {
+      text(ctx, 'STATION EVENT LOG', x, 20, 15, C.dim);
+      S.log.slice(-13).forEach((l, i) => text(ctx, l, x, 46 + i * 26, 12, l.includes('DEFEATED') ? '#ff8a80' : C.text, 'left', 'normal'));
+      if (!S.log.length) para(ctx, 'No events yet. Trips and instructor overrides are logged here.', x, 40, mw, 12, C.dim, 16, 'normal');
+      return;
+    }
+    ctx.fillStyle = '#7f1d1d'; ctx.fillRect(CAM_W, 0, w - CAM_W, 34);
+    text(ctx, 'INCIDENT REPORT', x, 17, 16, '#fff');
+    let y = para(ctx, B.title, x, 42, mw, 14, '#ff8a80', 17, 'bold') + 4;
+    y = para(ctx, B.cause, x, y, mw, 11, C.text, 14, 'normal') + 6;
+    text(ctx, 'PROTECTIONS DEFEATED', x, y + 6, 11, C.dim); y += 16;
+    if (!B.defeated.length) y = para(ctx, '(none)', x, y, mw, 11, C.text, 14, 'normal');
+    B.defeated.forEach(d => { y = para(ctx, '✗ ' + d, x, y, mw, 11, '#ff8a80', 14, 'normal'); });
+    y += 6; text(ctx, 'SEQUENCE', x, y + 6, 11, C.dim); y += 16;
+    S.log.slice(-Math.max(1, Math.floor((h - y - 24) / 13))).forEach(l => { text(ctx, l, x, y + 6, 10, C.text, 'left', 'normal'); y += 13; });
+    text(ctx, 'Instructor > RESET STATION to start again', x, h - 12, 10, C.accent, 'left', 'normal');
+  }
+};
+
+/* ---------------- Damage overlay for plant screens ---------------- */
+const DAMAGE_SCREENS = ['process', 'elec', 'gtMon', 'hrsgMon', 'stationMon', 'stMon', 'pcms', 'cmTrain', 'cmPlot'];
+function damageOverlay(type, ctx, w, h, t) {
+  const B = S.boom;
+  if (!B || !DAMAGE_SCREENS.includes(type)) return;
+  // glitch: torn bands right after the blast, then occasional flicker
+  const n = B.t < 3 ? 14 : (rnd(Math.floor(t / 300) + type.length) < 0.15 ? 3 : 0);
+  for (let i = 0; i < n; i++) {
+    const y = rnd(i + t * 0.001) * h, bh = 4 + rnd(i * 3 + t * 0.002) * h * 0.06;
+    try { ctx.drawImage(ctx.canvas, 0, y, w, bh, (rnd(i * 5 + t) - 0.5) * w * 0.15, y, w, bh); } catch (e) { }
+    ctx.fillStyle = `rgba(${200 + 55 * rnd(i)},40,40,0.15)`; ctx.fillRect(0, y, w, bh);
+  }
+  if (B.t < 1) return;
+  const s = Math.min(w, h * 2.5) / 600;
+  ctx.fillStyle = 'rgba(80,0,0,0.55)'; ctx.fillRect(0, h / 2 - 48 * s, w, 96 * s);
+  const dead = Object.keys(S.dead).filter(k => S.dead[k]).join(' + ');
+  text(ctx, 'STATION EMERGENCY', w / 2, h / 2 - 18 * s, 34 * s, Math.floor(t / 500) % 2 ? '#fff' : '#ff8a80', 'center');
+  text(ctx, `${dead} DESTROYED  ·  ${B.title}`, w / 2, h / 2 + 22 * s, 15 * s, '#ffd1cc', 'center');
+}
+
+/* =========================================================================
    SOUND - all synthesised with Web Audio, no audio files.
    Plant noise reaches the control room "through the wall" (low-pass bus).
    Starts on the first tap / click (browser autoplay rules).
@@ -1712,6 +1961,25 @@ const SFX = (() => {
 
     // Annunciator horn
     N.hornO = osc('square', 880); N.horn = gain(0); chain(N.hornO, filt('bandpass', 1100, 1.2), N.horn, room);
+
+    // Disaster beds: fire roar + crackle, station evacuation siren (rising/falling), escaping steam
+    N.fire = gain(0); const fmod = gain(0.75); chain(noiseSrc(), filt('lowpass', 380, 0.6), fmod, N.fire, comp);
+    const fl = gain(0.25); chain(osc('sine', 0.7), fl); fl.connect(fmod.gain);
+    N.crk = gain(0); chain(noiseSrc(), filt('highpass', 3000, 0.7), N.crk, comp);
+    N.sirenO = osc('sawtooth', 500); N.siren = gain(0); chain(N.sirenO, filt('lowpass', 1600, 0.7), N.siren, comp);
+    N.steam = gain(0); chain(noiseSrc(), filt('highpass', 900, 0.4), N.steam, comp);
+  }
+  function explosion(kind) {   // a pressure wave through the building: thump, crack, roar, debris
+    const big = kind === 'gas' || kind === 'drum';
+    tone(55, 18, 2.8, 1.0, 'sine', comp); tone(90, 25, 1.4, 0.9, 'triangle', comp);
+    burst(0.12, 'highpass', 1500, 0.5, 1.0, comp);
+    burst(3.5, 'lowpass', 1200, 0.6, big ? 1.0 : 0.8, comp, 90);
+    burst(2.5, 'bandpass', 500, 0.8, 0.5, comp, 150, 0.15);
+    if (kind === 'overspeed' || kind === 'rub') {   // metal: screech then shrapnel
+      tone(2400, 300, 1.6, 0.35, 'sawtooth', comp); tone(1700, 220, 1.9, 0.25, 'square', comp, 0.1);
+    }
+    for (let i = 0; i < 26; i++) burst(0.05 + Math.random() * 0.12, 'bandpass', 900 + Math.random() * 3500, 3, 0.15 + Math.random() * 0.3, comp, null, 0.25 + Math.random() * 3.2);
+    [0.6, 1.3, 2.1].forEach(d => tone(70, 30, 0.6, 0.5, 'sine', comp, d));
   }
 
   // ---- one-shots
@@ -1745,10 +2013,18 @@ const SFX = (() => {
     burst(1.2, 'highpass', 1800, 0.5, 0.18, plant, null, 0.1);
   }
 
+  let boomSeen = null;
   function update() {
     if (!ac || ac.state !== 'running') return;
     const now = ac.currentTime, dt = Math.min(0.2, now - lastT); lastT = now;
     const g = S.gt, st = S.st;
+    if (S.boom && boomSeen !== S.boom) { boomSeen = S.boom; if (LEVELS[lvl][1] > 0) explosion(S.boom.kind); }
+    const B = S.boom;
+    set(N.fire.gain, B ? Math.min(0.55, B.t / 3) * (B.kind === 'tubes' ? 0.5 : 1) : 0, 0.5);
+    set(N.crk.gain, B && Math.random() < 0.25 ? 0.05 + Math.random() * 0.1 : 0, 0.01);
+    set(N.siren.gain, B && B.t > 4 ? 0.09 : 0, 0.3);
+    set(N.sirenO.frequency, 450 + 350 * (0.5 + 0.5 * Math.sin(now * 2 * Math.PI / 6)), 0.05);
+    set(N.steam.gain, B && (B.kind === 'drum' || B.kind === 'tubes') ? 0.5 * Math.exp(-B.t / 60) : 0, 0.3);
 
     // events from state changes (a scenario reset replaces S, so no sounds then)
     const snap = { s: S, gcb: S.cb.GT, scb: S.cb.ST, c1: S.cct.C1, c2: S.cct.C2, flame: g.flame,
@@ -1844,6 +2120,7 @@ AFRAME.registerComponent('screen', {
     if (t - this.last < this.data.rate || !this.el.object3D.visible) return;
     this.last = t;
     PANELS[this.data.type].draw(this.ctx, this.c.width, this.c.height, t);
+    damageOverlay(this.data.type, this.ctx, this.c.width, this.c.height, t);
     this.tex.needsUpdate = true;
   }
 });
@@ -1917,8 +2194,45 @@ const VIEWS = {
   mimic: [0, -2.3, 0],
   pcms:  [-2.98, -1.12, 70],
   cm:    [2.41, 1.77, -95],
-  instr: [-2.39, 1.5, 120]
+  instr: [-2.39, 1.5, 120],
+  ovr:   [-3.14, 0.2, 120],
+  cctv:  [-2.7, 3.3, 90]
 };
+
+/* ---- Disaster effects: blast shake, emergency lighting, smoke haze ---- */
+AFRAME.registerComponent('disaster-fx', {
+  init() {
+    this.hemi = document.getElementById('lHemi'); this.dir = document.getElementById('lDir');
+    this.red = document.getElementById('lRed'); this.off = new THREE.Vector3(); this.state = null;
+    this.fog = new THREE.FogExp2(0x2a1d16, 0);
+  },
+  tick(t) {
+    const B = S.boom, rig = document.getElementById('rig').object3D, sc = this.el.object3D;
+    rig.position.sub(this.off); this.off.set(0, 0, 0);
+    if (!B) {
+      if (this.state) {   // station reset: normal lighting back
+        this.state = null; sc.fog = null; this.lit = null;
+        this.hemi.setAttribute('light', 'intensity', 1.4); this.dir.setAttribute('light', 'intensity', 0.6);
+        this.red.setAttribute('light', 'intensity', 0);
+        document.querySelectorAll('.lstrip').forEach(e => e.setAttribute('material', 'color', '#f4f8ff'));
+      }
+      return;
+    }
+    if (!this.state) { this.state = B; sc.fog = this.fog; }
+    const bt = B.t;
+    // pressure-wave shake: short, small, decaying (kept gentle for VR comfort)
+    const a = 0.05 * Math.exp(-bt / 0.5);
+    if (a > 0.002) { this.off.set((Math.random() - 0.5) * a, (Math.random() - 0.5) * a * 0.5, (Math.random() - 0.5) * a); rig.position.add(this.off); }
+    // main lighting fails, flickers, then emergency lighting only
+    let main = bt < 0.15 ? 3 : bt < 3 ? (Math.random() < 0.4 ? 0.9 : 0.1) : 0.12;
+    this.hemi.setAttribute('light', 'intensity', main);
+    this.dir.setAttribute('light', 'intensity', bt < 3 ? main * 0.3 : 0);
+    this.red.setAttribute('light', 'intensity', bt < 1 ? 0 : 0.8 + 0.35 * Math.sin(t / 400));
+    const lit = main > 0.5 ? '#f4f8ff' : '#2a2224';
+    if (lit !== this.lit) { this.lit = lit; document.querySelectorAll('.lstrip').forEach(e => e.setAttribute('material', 'color', lit)); }
+    this.fog.density = Math.min(0.11, bt * 0.002);
+  }
+});
 function goView(k) {
   const [x, z, yaw] = VIEWS[k], rig = document.getElementById('rig'), cam = document.getElementById('cam');
   rig.object3D.position.set(x, 0, z);
@@ -1953,7 +2267,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const strip = document.createElement('a-box');
     strip.setAttribute('width', 9); strip.setAttribute('height', 0.05); strip.setAttribute('depth', 0.35);
     strip.setAttribute('position', `0 4.17 ${z}`);
-    strip.setAttribute('material', 'shader: flat; color: #f4f8ff');
+    strip.setAttribute('material', 'shader: flat; color: #f4f8ff'); strip.classList.add('lstrip');
     room.appendChild(strip);
   });
 
@@ -2004,18 +2318,20 @@ document.addEventListener('DOMContentLoaded', () => {
     <button data-view="pcms">PCMS</button>
     <button data-view="cm">CM station</button>
     <button data-view="instr">Instructor</button>
+    <button data-view="ovr">Overrides</button>
+    <button data-view="cctv">CCTV</button>
     <button id="btnManual">Manual</button>
     <button id="btnSound">SOUND MED</button>
   </div>
   <div class="hint"><b>Phone:</b> drag to look, tap screens and buttons. <b>Mac:</b> drag + WASD. <b>Quest:</b> Enter VR, trigger to click, left stick walk, right stick turn.</div>
 </div>
 
-<a-scene plant renderer="antialias: true; colorManagement: true"
+<a-scene plant disaster-fx renderer="antialias: true; colorManagement: true"
          cursor="rayOrigin: mouse" raycaster="objects: .clickable; far: 20"
          background="color: #101418" loading-screen="dotsColor: #4fc3f7; backgroundColor: #0b1118">
 
-  <a-entity light="type: hemisphere; color: #e8eef5; groundColor: #30363c; intensity: 1.4"></a-entity>
-  <a-entity light="type: directional; intensity: 0.6" position="1 4 2"></a-entity>
+  <a-entity id="lHemi" light="type: hemisphere; color: #e8eef5; groundColor: #30363c; intensity: 1.4"></a-entity>
+  <a-entity id="lDir" light="type: directional; intensity: 0.6" position="1 4 2"></a-entity>
 
   <a-entity id="room">
     <a-plane grid-floor width="14" height="14" rotation="-90 0 0" material="color: #ffffff; roughness: 0.9"></a-plane>
@@ -2059,6 +2375,20 @@ document.addEventListener('DOMContentLoaded', () => {
     <a-box width="1.6" height="0.05" depth="0.75" position="0 -0.55 0.3" material="color: #7a6b58; roughness: 0.6"></a-box>
     <a-box width="1.6" height="0.8" depth="0.6" position="0 -0.98 0.25" material="color: #3c4249"></a-box>
   </a-entity>
+
+  <a-entity id="lRed" light="type: point; color: #ff2a1a; intensity: 0; distance: 16; decay: 1" position="0 3.6 0.5"></a-entity>
+
+  <!-- Instructor: protection overrides -->
+  <a-entity position="-4.35 1.3 0.9" rotation="0 120 0">
+    <a-box width="1.46" height="0.86" depth="0.04" position="0 0 -0.03" material="color: #2a1515"></a-box>
+    <a-entity class="clickable" screen="type: ovr; w: 1.4; h: 0.8; rate: 250"></a-entity>
+    <a-box width="1.6" height="0.05" depth="0.75" position="0 -0.55 0.3" material="color: #7a6b58; roughness: 0.6"></a-box>
+    <a-box width="1.6" height="0.8" depth="0.6" position="0 -0.98 0.25" material="color: #3c4249"></a-box>
+  </a-entity>
+
+  <!-- CCTV + incident report, high on the left wall -->
+  <a-box width="3.1" height="1.79" depth="0.06" position="-5.97 2.98 3.3" rotation="0 90 0" material="color: #15191d"></a-box>
+  <a-entity screen="type: cctv; w: 3.0; h: 1.69; ppm: 240; rate: 90" position="-5.93 2.98 3.3" rotation="0 90 0"></a-entity>
 
   <!-- Floating manual reader -->
   <a-entity id="manualView" position="0 -50 0" visible="false">
